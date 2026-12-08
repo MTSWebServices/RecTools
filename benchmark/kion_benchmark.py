@@ -19,12 +19,15 @@ Test is filtered from cold users, cold items and pairs already seen in train.
 Users without recommendations stay in test with zero metrics.
 LightGCN `epochs` and `batch_size` are tuned on the previous week inside train (`--tune`),
 final test is never used for tuning.
+SASRec variants with semantic IDs (`sasrec_*sid*`) need item text embeddings (`--with-text-embeddings`,
+requires `sentence-transformers`, GPU is recommended), embeddings are cached in the data directory.
 
 Usage:
     python benchmark/kion_benchmark.py --data-dir /path/to/kion --tune
     python benchmark/kion_benchmark.py --models popular ease --output /tmp/kion.md
     python benchmark/kion_benchmark.py --max-users 20000 --tune --output /tmp/kion_smoke.md
     python benchmark/kion_benchmark.py --self-check
+    python benchmark/kion_benchmark.py --with-text-embeddings --models sasrec_ids sasrec_ids_sid_prefix
 
 Data is downloaded automatically if not present.
 `--max-users N` keeps N random users (by `--seed`) before the split for a quick smoke run.
@@ -35,8 +38,10 @@ Data is downloaded automatically if not present.
 import argparse
 import contextlib
 import functools
+import hashlib
 import io
 import itertools
+import json
 import os
 import time
 import typing as tp
@@ -56,12 +61,13 @@ from threadpoolctl import threadpool_limits
 
 import rectools
 from rectools import Columns
-from rectools.dataset import Dataset, Interactions
+from rectools.dataset import Dataset, Interactions, SparseFeatures
 from rectools.metrics import MAP, NDCG, CatalogCoverage, MeanInvUserFreq, Recall, Serendipity
 from rectools.model_selection import TimeRangeSplitter
 from rectools.models import EASEModel, ImplicitALSWrapperModel, LightGCNModel, PopularModel, SASRecModel
 from rectools.models.base import ModelBase
-from rectools.models.nn.item_net import IdEmbeddingsItemNet, ItemNetBase
+from rectools.models.nn.item_net import CatFeaturesItemNet, IdEmbeddingsItemNet, ItemNetBase
+from rectools.models.semantic_ids import ResidualKMeansQuantizer, semantic_ids_to_item_features
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BENCHMARK_DIR / "data" / "kion"
@@ -213,7 +219,11 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add benchmark CLI arguments. Extensions add their own flags here."""
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="KION data directory")
     parser.add_argument(
-        "--models", nargs="+", choices=list(MODEL_FACTORIES), default=list(MODEL_FACTORIES), help="Models to run"
+        "--models",
+        nargs="+",
+        choices=list(MODEL_FACTORIES),
+        default=[name for name in MODEL_FACTORIES if name not in SID_MODEL_FACTORIES],
+        help="Models to run, semantic IDs variants run only when listed explicitly",
     )
     parser.add_argument(
         "--device", choices=("gpu", "cpu"), default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu"
@@ -225,6 +235,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
         "--max-users", type=int, default=None, help="Keep only N random users before the split (smoke run)"
     )
     parser.add_argument("--self-check", action="store_true", help="Run split and metrics self-checks and exit")
+    parser.add_argument(
+        "--with-text-embeddings", action="store_true", help="Compute item text embeddings and semantic IDs"
+    )
 
 
 # ####  --------------  Data and split  --------------  #### #
@@ -464,6 +477,141 @@ Every user from filtered test is a target user, users without recommendations ge
 {params}
 
 {sections}"""
+
+
+# ####  --------------  Semantic IDs  --------------  #### #
+
+TEXT_ENCODER = "Qwen/Qwen3-Embedding-0.6B"
+TEXT_ENCODER_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+TEXT_FIELDS = ("title", "genres", "keywords", "description")
+TEXT_EMBEDDINGS_FILE = "item_text_embeddings.npz"
+QUANTIZER_PARAMS: tp.Dict[str, tp.Any] = {"n_levels": 3, "codebook_size": 256, "random_state": SEED}
+SID_FEATURES = [f"sid_{level}" for level in range(1, QUANTIZER_PARAMS["n_levels"] + 1)]
+
+
+def torch_device(device: str) -> str:
+    """Lightning accelerator name to torch device name."""
+    return "cuda" if device == "gpu" else device
+
+
+def build_item_texts(items: pd.DataFrame) -> pd.Series:
+    """Item text `title. genres. keywords. description`, empty fields are skipped."""
+    fields = items[list(TEXT_FIELDS)].fillna("").astype(str).apply(lambda col: col.str.strip())
+    return fields.apply(lambda row: ". ".join(value for value in row if value), axis=1)
+
+
+def text_embeddings_cache_key(item_ids: np.ndarray, texts: pd.Series) -> str:
+    payload = json.dumps([TEXT_ENCODER, TEXT_ENCODER_REVISION, item_ids.tolist(), texts.tolist()], ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def load_item_text_embeddings(items: pd.DataFrame, data_dir: Path, device: str) -> tp.Tuple[np.ndarray, np.ndarray]:
+    """Item ids and L2-normalized text embeddings of all items, cached while ids, texts and encoder are the same."""
+    item_ids = items[Columns.Item].to_numpy()
+    texts = build_item_texts(items)
+    key = text_embeddings_cache_key(item_ids, texts)
+    path = data_dir / TEXT_EMBEDDINGS_FILE
+    if path.exists():
+        with np.load(path) as cache:
+            if str(cache["key"]) == key:
+                print(f"Using item text embeddings from {path}")
+                return cache["item_ids"], cache["embeddings"]
+
+    from sentence_transformers import SentenceTransformer  # pylint: disable=import-outside-toplevel
+
+    print(f"Computing item text embeddings with {TEXT_ENCODER} ...")
+    encoder = SentenceTransformer(TEXT_ENCODER, revision=TEXT_ENCODER_REVISION, device=torch_device(device))
+    embeddings = encoder.encode(texts.tolist(), batch_size=64, normalize_embeddings=True, show_progress_bar=True)
+    np.savez(path, item_ids=item_ids, embeddings=embeddings.astype(np.float32), key=key)
+    return item_ids, embeddings
+
+
+def prepare_semantic_ids(ctx: BenchmarkContext, args: argparse.Namespace) -> None:
+    """Fit the quantizer on text embeddings of train items and put their semantic IDs to `ctx.extras`."""
+    if not args.with_text_embeddings:
+        sid_models = [name for name in args.models if name in SID_MODEL_FACTORIES]
+        if sid_models:
+            raise ValueError(f"Models {sid_models} require `--with-text-embeddings`")
+        return
+    item_ids, embeddings = load_item_text_embeddings(ctx.items, ctx.data_dir, ctx.device)
+    # features of items absent in train would add them to the dataset as warm items
+    is_train_item = np.isin(item_ids, ctx.train[Columns.Item].unique())
+    quantizer = ResidualKMeansQuantizer(**QUANTIZER_PARAMS).fit(embeddings[is_train_item])
+    ctx.extras["sid_item_ids"] = item_ids[is_train_item]
+    ctx.extras["sid_codes"] = quantizer.transform(embeddings[is_train_item])
+
+
+def genre_features(ctx: BenchmarkContext) -> pd.DataFrame:
+    """Genre features as in `examples/tutorials/transformers_tutorial.ipynb`, for train items only."""
+    items = ctx.items.loc[ctx.items[Columns.Item].isin(ctx.train[Columns.Item])]
+    genres = items["genres"].str.lower().str.replace(", ", ",", regex=False).str.split(",")
+    features = pd.DataFrame({"id": items[Columns.Item], "value": genres}).explode("value")
+    features["feature"] = "genre"
+    return features
+
+
+def make_sasrec_with_features(
+    block_types: tp.Sequence[tp.Type[ItemNetBase]],
+    features_name: str,
+    ctx: BenchmarkContext,
+) -> ModelRun:
+    """Build SASRec with `SASREC_PARAMS` and its own dataset with only `features_name` categorical features."""
+    if features_name == "genre":
+        features, cat_features = genre_features(ctx), ["genre"]
+    else:
+        mode = tp.cast(tp.Literal["prefix", "unigram"], features_name.removeprefix("sid_"))
+        features = semantic_ids_to_item_features(ctx.extras["sid_item_ids"], ctx.extras["sid_codes"], mode=mode)
+        cat_features = SID_FEATURES
+    dataset = Dataset.construct(ctx.train, item_features_df=features, cat_item_features=cat_features)
+
+    # every variant is trained on the same interactions and sees only its own features
+    assert isinstance(dataset.item_features, SparseFeatures)
+    assert {name for name, _ in dataset.item_features.names} == set(cat_features)
+    assert len(dataset.interactions.df) == len(ctx.train)
+    assert dataset.item_id_map.size == ctx.train[Columns.Item].nunique()
+
+    params = {
+        **SASREC_PARAMS,
+        "item_net_block_types": ", ".join(block.__name__ for block in block_types),
+        "features": features_name,
+    }
+    return ModelRun(make_sasrec_model(ctx, block_types), dataset, params, {"on_unsupported_targets": "warn"})
+
+
+SID_MODEL_FACTORIES: tp.Dict[str, ModelFactory] = {
+    "sasrec_ids_sid_prefix": functools.partial(
+        make_sasrec_with_features, (IdEmbeddingsItemNet, CatFeaturesItemNet), "sid_prefix"
+    ),
+    "sasrec_ids_sid_unigram": functools.partial(
+        make_sasrec_with_features, (IdEmbeddingsItemNet, CatFeaturesItemNet), "sid_unigram"
+    ),
+    "sasrec_sid_prefix": functools.partial(make_sasrec_with_features, (CatFeaturesItemNet,), "sid_prefix"),
+}
+MODEL_FACTORIES["sasrec_ids_genres"] = functools.partial(
+    make_sasrec_with_features, (IdEmbeddingsItemNet, CatFeaturesItemNet), "genre"
+)
+MODEL_FACTORIES.update(SID_MODEL_FACTORIES)
+PREPARE_HOOKS.append(prepare_semantic_ids)
+FULL_RUN_COMMAND = f"{FULL_RUN_COMMAND} --with-text-embeddings --models {' '.join(MODEL_FACTORIES)}"
+
+
+def semantic_ids_section(ctx: BenchmarkContext) -> str:
+    codes = ctx.extras.get("sid_codes")
+    if codes is None:
+        return ""
+    collisions = pd.DataFrame(codes).duplicated(keep=False).mean()
+    return (
+        "## Semantic IDs\n\n"
+        f"Item text `{'. '.join(TEXT_FIELDS)}` (empty fields skipped) is encoded by `{TEXT_ENCODER}` "
+        f"(revision `{TEXT_ENCODER_REVISION[:8]}`, `normalize_embeddings=True`).\n"
+        f"`ResidualKMeansQuantizer({QUANTIZER_PARAMS})` is fitted on {len(codes)} train items: "
+        f"`n_levels={QUANTIZER_PARAMS['n_levels']}`, `codebook_size={QUANTIZER_PARAMS['codebook_size']}`.\n"
+        "Features: `prefix` - code prefixes of levels `1..l`, `unigram` - code of level `l`.\n\n"
+        f"Share of items whose full code collides with another item: {collisions:.4f}\n"
+    )
+
+
+REPORT_SECTIONS.append(semantic_ids_section)
 
 
 # ####  --------------  Self-check  --------------  #### #
