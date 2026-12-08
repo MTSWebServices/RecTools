@@ -39,7 +39,7 @@ from ..vector import Factors, VectorModel
 from .utils import TrainerCallable, TrainerCallableSerialized
 
 
-def build_normalized_adjacency(ui_csr: sparse.csr_matrix) -> sparse.coo_matrix:
+def build_normalized_adjacency(ui_csr: sparse.csr_matrix) -> sparse.csr_matrix:
     """
     Build symmetrically normalized adjacency matrix ``D^-1/2 A D^-1/2`` of a bipartite user-item graph.
 
@@ -52,8 +52,8 @@ def build_normalized_adjacency(ui_csr: sparse.csr_matrix) -> sparse.coo_matrix:
 
     Returns
     -------
-    coo_matrix
-        Matrix of shape ``(n_users + n_items, n_users + n_items)``: users go first, then items.
+    csr_matrix
+        Symmetric matrix of shape ``(n_users + n_items, n_users + n_items)``: users go first, then items.
     """
     graph = sparse.csr_matrix(ui_csr, dtype=np.float32, copy=True)
     graph.sum_duplicates()
@@ -62,7 +62,22 @@ def build_normalized_adjacency(ui_csr: sparse.csr_matrix) -> sparse.coo_matrix:
     degrees = np.asarray(adjacency.sum(axis=1)).ravel()
     degrees[degrees == 0] = 1  # isolated nodes keep zero rows instead of division by zero
     d_inv_sqrt = sparse.diags(1 / np.sqrt(degrees)).astype(np.float32)
-    return (d_inv_sqrt @ adjacency @ d_inv_sqrt).tocoo()
+    normalized = (d_inv_sqrt @ adjacency @ d_inv_sqrt).tocsr()
+    normalized.sort_indices()
+    return normalized
+
+
+class _SymmetricSparseMM(torch.autograd.Function):  # pylint: disable=abstract-method
+    """Product of a symmetric sparse matrix and a dense one: gradient is the same product, no transpose needed."""
+
+    @staticmethod
+    def forward(ctx: tp.Any, matrix: torch.Tensor, dense: torch.Tensor) -> torch.Tensor:
+        ctx.matrix = matrix
+        return matrix @ dense
+
+    @staticmethod
+    def backward(ctx: tp.Any, grad: torch.Tensor) -> tp.Tuple[None, torch.Tensor]:  # type: ignore[override]
+        return None, ctx.matrix @ grad
 
 
 class LightGCNLightningModule(LightningModule):
@@ -101,13 +116,17 @@ class LightGCNLightningModule(LightningModule):
         nn.init.normal_(self.embeddings.weight, std=0.1)
 
         adjacency = build_normalized_adjacency(ui_csr)
-        indices = torch.from_numpy(np.vstack((adjacency.row, adjacency.col)).astype(np.int64))
-        values = torch.from_numpy(adjacency.data)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+            adjacency_tensor = torch.sparse_csr_tensor(
+                torch.from_numpy(adjacency.indptr.astype(np.int64)),
+                torch.from_numpy(adjacency.indices.astype(np.int64)),
+                torch.from_numpy(adjacency.data),
+                adjacency.shape,
+            )
         self.adjacency: torch.Tensor
         self.positive_keys: torch.Tensor
-        self.register_buffer(
-            "adjacency", torch.sparse_coo_tensor(indices, values, adjacency.shape).coalesce(), persistent=False
-        )
+        self.register_buffer("adjacency", adjacency_tensor, persistent=False)
 
         ui_coo = ui_csr.tocoo()
         keys = np.unique(ui_coo.row.astype(np.int64) * self.n_items + ui_coo.col)
@@ -118,7 +137,7 @@ class LightGCNLightningModule(LightningModule):
         layer = self.embeddings.weight
         total = layer
         for _ in range(self.n_layers):
-            layer = torch.sparse.mm(self.adjacency, layer)  # pylint: disable=not-callable
+            layer = _SymmetricSparseMM.apply(self.adjacency, layer)
             total = total + layer
         final = total / (self.n_layers + 1)
         return final[: self.n_users], final[self.n_users :]

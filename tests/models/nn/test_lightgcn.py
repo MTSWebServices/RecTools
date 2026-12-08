@@ -137,6 +137,19 @@ class TestLightGCNLightningModule:
         expected = (e_0 + adjacency @ e_0) / 2
         np.testing.assert_allclose(torch.cat((users, items)).detach().numpy(), expected, rtol=1e-5, atol=1e-7)
 
+    def test_layers_gradient_matches_dense_propagation(self, ui_csr: sparse.csr_matrix) -> None:
+        module = self.make_module(ui_csr, n_layers=2)
+        users, items = module()
+        (users.sum() + (items**2).sum()).backward()
+        actual = module.embeddings.weight.grad
+
+        e_0 = module.embeddings.weight.detach().clone().requires_grad_(True)  # pylint: disable=not-callable
+        adjacency = torch.from_numpy(to_dense(build_normalized_adjacency(ui_csr)))
+        final = (e_0 + adjacency @ e_0 + adjacency @ adjacency @ e_0) / 3
+        n_users = ui_csr.shape[0]
+        (final[:n_users].sum() + (final[n_users:] ** 2).sum()).backward()
+        torch.testing.assert_close(actual, e_0.grad)
+
     def test_loss_matches_manual_bpr_with_l2(self, ui_csr: sparse.csr_matrix) -> None:
         module = self.make_module(ui_csr, n_layers=2, regularization=0.1)
         users, positives, negatives = torch.tensor([0, 1, 1]), torch.tensor([0, 1, 2]), torch.tensor([3, 4, 5])

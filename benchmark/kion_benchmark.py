@@ -153,7 +153,8 @@ def make_als(ctx: BenchmarkContext) -> ModelRun:
 
 def make_sasrec_ids(ctx: BenchmarkContext) -> ModelRun:
     trainer_func = functools.partial(make_trainer, ctx.device, SASREC_PARAMS["epochs"], True)
-    model = SASRecModel(**SASREC_PARAMS, recommend_torch_device=ctx.device, get_trainer_func=trainer_func)
+    torch_device = "cuda" if ctx.device == "gpu" else ctx.device
+    model = SASRecModel(**SASREC_PARAMS, recommend_torch_device=torch_device, get_trainer_func=trainer_func)
     params = {**SASREC_PARAMS, "item_net_block_types": "IdEmbeddingsItemNet"}
     return ModelRun(model, Dataset.construct(ctx.train), params, {"on_unsupported_targets": "warn"})
 
@@ -361,6 +362,7 @@ def lightgcn_tuning_section(ctx: BenchmarkContext) -> str:
         f"the best by MAP@{K} is used for all `n_layers`.\n"
         f"Validation: the same split applied to train, {ctx.extras['validation_info']}.\n\n"
         f"{format_table(tuning[columns])}\n\n"
+        f"Popular on the same validation week: MAP@{K} = {ctx.extras['validation_popular'][f'MAP@{K}']:.4g}.\n\n"
         f"Selected: `{ctx.extras['lightgcn_params']}`\n"
     )
 
@@ -459,6 +461,7 @@ def main() -> None:
         extras["lightgcn_params"] = {"epochs": int(best["epochs"]), "batch_size": int(best["batch_size"])}
         extras["lightgcn_tuning"] = tuning
         extras["validation_info"] = split_last_week(split.train).info
+        extras["validation_popular"] = evaluate_on_validation("popular", make_popular, split.train, items, args)
         print(f"LightGCN tuning:\n{tuning[['epochs', 'batch_size', f'MAP@{K}']]}")
 
     ctx = make_context(split.train, items, args)
