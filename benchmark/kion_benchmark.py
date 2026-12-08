@@ -56,7 +56,7 @@ from rectools.metrics import MAP, NDCG, CatalogCoverage, MeanInvUserFreq, Recall
 from rectools.model_selection import TimeRangeSplitter
 from rectools.models import EASEModel, ImplicitALSWrapperModel, LightGCNModel, PopularModel, SASRecModel
 from rectools.models.base import ModelBase
-from rectools.models.nn.item_net import IdEmbeddingsItemNet
+from rectools.models.nn.item_net import IdEmbeddingsItemNet, ItemNetBase
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BENCHMARK_DIR / "data" / "kion"
@@ -151,12 +151,26 @@ def make_als(ctx: BenchmarkContext) -> ModelRun:
     return ModelRun(model, Dataset.construct(ctx.train), params)
 
 
+def sasrec_cpu_trainer() -> Trainer:
+    return make_trainer("cpu", SASREC_PARAMS["epochs"], deterministic=True)
+
+
+def make_sasrec_model(
+    ctx: BenchmarkContext, item_net_block_types: tp.Sequence[tp.Type[ItemNetBase]] = (IdEmbeddingsItemNet,)
+) -> SASRecModel:
+    """Create SASRec with `SASREC_PARAMS` on the benchmark device."""
+    # SASRec serializes `get_trainer_func` during fit, so only functions with `__qualname__` are allowed here
+    on_gpu = ctx.device == "gpu"
+    return SASRecModel(
+        **{**SASREC_PARAMS, "item_net_block_types": tuple(item_net_block_types)},
+        recommend_torch_device="cuda" if on_gpu else ctx.device,
+        get_trainer_func=None if on_gpu else sasrec_cpu_trainer,  # default trainer uses GPU
+    )
+
+
 def make_sasrec_ids(ctx: BenchmarkContext) -> ModelRun:
-    trainer_func = functools.partial(make_trainer, ctx.device, SASREC_PARAMS["epochs"], True)
-    torch_device = "cuda" if ctx.device == "gpu" else ctx.device
-    model = SASRecModel(**SASREC_PARAMS, recommend_torch_device=torch_device, get_trainer_func=trainer_func)
     params = {**SASREC_PARAMS, "item_net_block_types": "IdEmbeddingsItemNet"}
-    return ModelRun(model, Dataset.construct(ctx.train), params, {"on_unsupported_targets": "warn"})
+    return ModelRun(make_sasrec_model(ctx), Dataset.construct(ctx.train), params, {"on_unsupported_targets": "warn"})
 
 
 def make_lightgcn(n_layers: int, ctx: BenchmarkContext) -> ModelRun:
