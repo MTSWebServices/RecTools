@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `LightGCNModel` graph collaborative filtering model with BPR loss, configs and serialization support ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
 - KION benchmark script `benchmark/kion_benchmark.py` comparing RecTools models on a time-based split ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
+- `ResidualKMeansQuantizer` and `semantic_ids_to_item_features` in `rectools.models.semantic_ids` to use semantic IDs of items as categorical features in transformer models
+- SASRec variants with semantic IDs from item text embeddings in KION benchmark (`--with-text-embeddings`)
 
 ### Changed
 - `TrainerCallable` and `TrainerCallableSerialized` moved to `rectools.models.nn.utils`, still importable from `rectools.models.nn.transformers.base` ([#337](https://github.com/MTSWebServices/RecTools/pull/337))

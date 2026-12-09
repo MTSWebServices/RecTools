@@ -1,9 +1,9 @@
 # KION benchmark
 
 > **Smoke run on 20000 sampled users (`--max-users 20000 --seed 42`), not a full benchmark result.**
-> Full benchmark: `python benchmark/kion_benchmark.py --tune`
+> Full benchmark: `python benchmark/kion_benchmark.py --tune --with-text-embeddings --models popular ease als sasrec_ids lightgcn_0 lightgcn_1 lightgcn_2 lightgcn_3 sasrec_ids_genres sasrec_ids_sid_prefix sasrec_ids_sid_unigram sasrec_sid_prefix`
 
-- **Date:** 2026-12-09 20:14
+- **Date:** 2026-12-09 04:58
 - **rectools:** 0.19.0, **torch:** 2.10.0+cu128
 - **Device:** NVIDIA GeForce RTX 4080 SUPER
 - **Seed:** 42
@@ -32,14 +32,18 @@ Every user from filtered test is a target user, users without recommendations ge
 
 | model | MAP@10 | Recall@10 | NDCG@10 | MeanInvUserFreq@10 | Serendipity@10 | CatalogCoverage@10 | fit_time_s | reco_time_s | target_users | users_with_reco |
 |---|---|---|---|---|---|---|---|---|---|---|
-| popular | 0.08752 | 0.1768 | 0.04554 | 3.724 | 5.398e-06 | 0.004616 | 0.001954 | 0.01261 | 2203 | 2203 |
-| ease | 0.07057 | 0.1608 | 0.03922 | 5.383 | 0.0001066 | 0.1492 | 0.9832 | 0.06762 | 2203 | 2203 |
-| als | 0.01933 | 0.05159 | 0.0138 | 7.048 | 0.00014 | 0.06033 | 0.1098 | 0.01803 | 2203 | 2203 |
-| sasrec_ids | 0.09657 | 0.1892 | 0.04935 | 3.898 | 1.593e-05 | 0.009233 | 8.812 | 0.1332 | 2203 | 2199 |
-| lightgcn_0 | 0.06143 | 0.1393 | 0.03395 | 4.906 | 3.13e-05 | 0.1062 | 1.338 | 0.01854 | 2203 | 2203 |
-| lightgcn_1 | 0.08843 | 0.1803 | 0.04568 | 3.966 | 1.26e-05 | 0.04903 | 1.366 | 0.01865 | 2203 | 2203 |
-| lightgcn_2 | 0.08671 | 0.1729 | 0.04485 | 3.879 | 7.284e-06 | 0.03343 | 1.391 | 0.01793 | 2203 | 2203 |
-| lightgcn_3 | 0.08522 | 0.1693 | 0.04409 | 3.844 | 6.669e-06 | 0.02451 | 1.419 | 0.01804 | 2203 | 2203 |
+| popular | 0.08752 | 0.1768 | 0.04554 | 3.724 | 5.398e-06 | 0.004616 | 0.002817 | 0.02038 | 2203 | 2203 |
+| ease | 0.07057 | 0.1608 | 0.03922 | 5.383 | 0.0001066 | 0.1492 | 1.036 | 0.08783 | 2203 | 2203 |
+| als | 0.01933 | 0.05159 | 0.0138 | 7.048 | 0.00014 | 0.06033 | 0.08853 | 0.01783 | 2203 | 2203 |
+| sasrec_ids | 0.09657 | 0.1892 | 0.04935 | 3.898 | 1.593e-05 | 0.009233 | 8.622 | 0.1243 | 2203 | 2199 |
+| lightgcn_0 | 0.06143 | 0.1393 | 0.03395 | 4.906 | 3.13e-05 | 0.1062 | 14.63 | 0.01805 | 2203 | 2203 |
+| lightgcn_1 | 0.08843 | 0.1803 | 0.04568 | 3.966 | 1.26e-05 | 0.04903 | 14.71 | 0.01805 | 2203 | 2203 |
+| lightgcn_2 | 0.08671 | 0.1729 | 0.04485 | 3.879 | 7.284e-06 | 0.03343 | 14.72 | 0.01817 | 2203 | 2203 |
+| lightgcn_3 | 0.08522 | 0.1693 | 0.04409 | 3.844 | 6.669e-06 | 0.02451 | 14.7 | 0.01821 | 2203 | 2203 |
+| sasrec_ids_genres | 0.1035 | 0.1997 | 0.05321 | 4.489 | 8.163e-05 | 0.05842 | 8.772 | 0.1125 | 2203 | 2199 |
+| sasrec_ids_sid_prefix | 0.1001 | 0.216 | 0.05266 | 5.174 | 0.000158 | 0.06988 | 8.804 | 0.1152 | 2203 | 2199 |
+| sasrec_ids_sid_unigram | 0.1017 | 0.2072 | 0.05338 | 4.551 | 9.643e-05 | 0.04187 | 8.723 | 0.1132 | 2203 | 2199 |
+| sasrec_sid_prefix | 0.07491 | 0.1818 | 0.04205 | 6.385 | 0.0001234 | 0.05922 | 8.803 | 0.1138 | 2203 | 2199 |
 
 ## Hyperparameters
 
@@ -53,6 +57,10 @@ Every user from filtered test is a target user, users without recommendations ge
 | lightgcn_1 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 1}` |
 | lightgcn_2 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 2}` |
 | lightgcn_3 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 3}` |
+| sasrec_ids_genres | `{'loss': 'softmax', 'item_net_block_types': 'IdEmbeddingsItemNet, CatFeaturesItemNet', 'deterministic': True, 'epochs': 3, 'features': 'genre'}` |
+| sasrec_ids_sid_prefix | `{'loss': 'softmax', 'item_net_block_types': 'IdEmbeddingsItemNet, CatFeaturesItemNet', 'deterministic': True, 'epochs': 3, 'features': 'sid_prefix'}` |
+| sasrec_ids_sid_unigram | `{'loss': 'softmax', 'item_net_block_types': 'IdEmbeddingsItemNet, CatFeaturesItemNet', 'deterministic': True, 'epochs': 3, 'features': 'sid_unigram'}` |
+| sasrec_sid_prefix | `{'loss': 'softmax', 'item_net_block_types': 'CatFeaturesItemNet', 'deterministic': True, 'epochs': 3, 'features': 'sid_prefix'}` |
 
 ## LightGCN tuning (validation week)
 
@@ -61,13 +69,21 @@ Validation: the same split applied to train, {'test_start': Timestamp('2021-08-0
 
 | epochs | batch_size | MAP@10 | Recall@10 | NDCG@10 | fit_time_s |
 |---|---|---|---|---|---|
-| 10 | 8192 | 0.08505 | 0.1812 | 0.04235 | 0.5603 |
-| 10 | 32768 | 0.08349 | 0.1837 | 0.04184 | 0.2312 |
-| 20 | 8192 | 0.08528 | 0.1807 | 0.04219 | 0.7015 |
-| 20 | 32768 | 0.08434 | 0.1812 | 0.042 | 0.3988 |
-| 40 | 8192 | 0.08534 | 0.1808 | 0.04236 | 1.341 |
-| 40 | 32768 | 0.08478 | 0.181 | 0.04217 | 0.7717 |
+| 10 | 8192 | 0.08505 | 0.1812 | 0.04235 | 3.544 |
+| 10 | 32768 | 0.08349 | 0.1837 | 0.04184 | 3.839 |
+| 20 | 8192 | 0.08528 | 0.1807 | 0.04219 | 6.758 |
+| 20 | 32768 | 0.08434 | 0.1812 | 0.042 | 7.555 |
+| 40 | 8192 | 0.08534 | 0.1808 | 0.04236 | 13.45 |
+| 40 | 32768 | 0.08478 | 0.181 | 0.04217 | 15.1 |
 
 Popular on the same validation week: MAP@10 = 0.08428.
 
 Selected: `{'epochs': 40, 'batch_size': 8192}`
+
+## Semantic IDs
+
+Item text `title. genres. keywords. description` (empty fields skipped) is encoded by `Qwen/Qwen3-Embedding-0.6B` (revision `97b0c614`, `normalize_embeddings=True`).
+`ResidualKMeansQuantizer({'n_levels': 3, 'codebook_size': 256, 'random_state': 42})` is fitted on 6282 train items: `n_levels=3`, `codebook_size=256`.
+Features: `prefix` - code prefixes of levels `1..l`, `unigram` - code of level `l`.
+
+Share of items whose full code collides with another item: 0.2549
