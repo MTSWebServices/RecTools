@@ -173,6 +173,14 @@ class TestResidualKMeansQuantizer:
         ]
         np.testing.assert_array_equal(codes[0], codes[1])
 
+    def test_quantizer_duplicate_embeddings(self) -> None:
+        # residuals on the second level are all zero
+        embeddings = np.repeat(np.random.default_rng(0).normal(size=(4, 8)), 5, axis=0)
+        quantizer = ResidualKMeansQuantizer(n_levels=2, codebook_size=4, random_state=1).fit(embeddings)
+        codes = quantizer.transform(embeddings)
+        assert codes.min() >= 0 and codes.max() < 4
+        assert all(np.isfinite(codebook).all() for codebook in quantizer.codebooks)
+
 
 def _rng_after_first_level(embeddings: np.ndarray) -> np.random.Generator:
     rng = np.random.default_rng(1)
