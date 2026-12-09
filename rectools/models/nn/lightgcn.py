@@ -67,6 +67,22 @@ def build_normalized_adjacency(ui_csr: sparse.csr_matrix) -> sparse.csr_matrix:
     return normalized
 
 
+def to_torch_sparse(matrix: sparse.csr_matrix) -> torch.Tensor:
+    """Convert scipy CSR matrix to torch CSR tensor or to COO tensor if CSR is unavailable (old torch)."""
+    if hasattr(torch, "sparse_csr_tensor"):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+            return torch.sparse_csr_tensor(
+                torch.from_numpy(matrix.indptr.astype(np.int64)),
+                torch.from_numpy(matrix.indices.astype(np.int64)),
+                torch.from_numpy(matrix.data),
+                matrix.shape,
+            )
+    coo = matrix.tocoo()
+    indices = torch.from_numpy(np.vstack((coo.row, coo.col)).astype(np.int64))
+    return torch.sparse_coo_tensor(indices, torch.from_numpy(coo.data), coo.shape).coalesce()
+
+
 class _SymmetricSparseMM(torch.autograd.Function):  # pylint: disable=abstract-method
     """Product of a symmetric sparse matrix and a dense one: gradient is the same product, no transpose needed."""
 
@@ -115,18 +131,11 @@ class LightGCNLightningModule(LightningModule):
         self.embeddings = nn.Embedding(self.n_users + self.n_items, n_factors)
         nn.init.normal_(self.embeddings.weight, std=0.1)
 
-        adjacency = build_normalized_adjacency(ui_csr)
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
-            adjacency_tensor = torch.sparse_csr_tensor(
-                torch.from_numpy(adjacency.indptr.astype(np.int64)),
-                torch.from_numpy(adjacency.indices.astype(np.int64)),
-                torch.from_numpy(adjacency.data),
-                adjacency.shape,
-            )
         self.adjacency: torch.Tensor
         self.positive_keys: torch.Tensor
-        self.register_buffer("adjacency", adjacency_tensor, persistent=False)
+        if n_layers > 0:
+            adjacency = to_torch_sparse(build_normalized_adjacency(ui_csr))
+            self.register_buffer("adjacency", adjacency, persistent=False)
 
         ui_coo = ui_csr.tocoo()
         keys = np.unique(ui_coo.row.astype(np.int64) * self.n_items + ui_coo.col)
@@ -135,6 +144,8 @@ class LightGCNLightningModule(LightningModule):
     def forward(self) -> tp.Tuple[torch.Tensor, torch.Tensor]:  # pylint: disable=arguments-differ
         """Return final user and item embeddings: mean of embeddings of layers ``0..n_layers``."""
         layer = self.embeddings.weight
+        if self.n_layers == 0:
+            return layer[: self.n_users], layer[self.n_users :]
         total = layer
         for _ in range(self.n_layers):
             layer = _SymmetricSparseMM.apply(self.adjacency, layer)
@@ -297,8 +308,8 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
             "n_layers": n_layers < 0,
             "batch_size": batch_size <= 0,
             "epochs": epochs <= 0,
-            "lr": lr <= 0,
-            "regularization": regularization < 0,
+            "lr": not np.isfinite(lr) or lr <= 0,
+            "regularization": not np.isfinite(regularization) or regularization < 0,
         }
         for name, is_invalid in invalid_params.items():
             if is_invalid:
@@ -391,8 +402,9 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         lightning_model.eval()
         with torch.no_grad():
             user_embeddings, item_embeddings = lightning_model()
-        self.user_embeddings = user_embeddings.cpu().numpy()
-        self.item_embeddings = item_embeddings.cpu().numpy()
+        # With `n_layers=0` embeddings are views of the parameter and keep `requires_grad`
+        self.user_embeddings = user_embeddings.detach().cpu().numpy()
+        self.item_embeddings = item_embeddings.detach().cpu().numpy()
 
     def _get_users_factors(self, dataset: Dataset) -> Factors:
         return Factors(self.user_embeddings)

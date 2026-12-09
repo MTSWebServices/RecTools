@@ -137,8 +137,18 @@ class TestLightGCNLightningModule:
         expected = (e_0 + adjacency @ e_0) / 2
         np.testing.assert_allclose(torch.cat((users, items)).detach().numpy(), expected, rtol=1e-5, atol=1e-7)
 
-    def test_layers_gradient_matches_dense_propagation(self, ui_csr: sparse.csr_matrix) -> None:
+    def test_zero_layers_have_no_adjacency(self, ui_csr: sparse.csr_matrix) -> None:
+        module = self.make_module(ui_csr, n_layers=0)
+        assert not hasattr(module, "adjacency")
+
+    @pytest.mark.parametrize("csr_available", (True, False))
+    def test_layers_gradient_matches_dense_propagation(
+        self, ui_csr: sparse.csr_matrix, csr_available: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if not csr_available:
+            monkeypatch.delattr(torch, "sparse_csr_tensor")
         module = self.make_module(ui_csr, n_layers=2)
+        assert module.adjacency.layout == (torch.sparse_csr if csr_available else torch.sparse_coo)
         users, items = module()
         (users.sum() + (items**2).sum()).backward()
         actual = module.embeddings.weight.grad
@@ -184,8 +194,9 @@ class TestLightGCNModel:
     def _seed_everything() -> None:
         seed_everything(SEED)
 
-    def test_u2i(self) -> None:
-        model = make_model().fit(DATASET)
+    @pytest.mark.parametrize("n_layers", (0, 2))
+    def test_u2i(self, n_layers: int) -> None:
+        model = make_model(n_layers=n_layers).fit(DATASET)
         users = np.array([10, 20, 30, 40])
 
         reco = model.recommend(users, DATASET, k=3, filter_viewed=False)
@@ -251,7 +262,11 @@ class TestLightGCNModel:
             ("epochs", 0),
             ("batch_size", 0),
             ("lr", 0.0),
+            ("lr", float("nan")),
+            ("lr", float("inf")),
             ("regularization", -1.0),
+            ("regularization", float("nan")),
+            ("regularization", float("inf")),
         ),
     )
     def test_invalid_params(self, param: str, value: tp.Any) -> None:
