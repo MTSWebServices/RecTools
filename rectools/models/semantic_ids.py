@@ -19,6 +19,7 @@ import typing as tp
 import numpy as np
 import pandas as pd
 from scipy.cluster.vq import kmeans2
+from scipy.spatial.distance import cdist
 
 from rectools.exceptions import NotFittedError
 
@@ -36,12 +37,10 @@ def _check_embeddings(embeddings: np.ndarray) -> np.ndarray:
 
 
 def _nearest_centroids(vectors: np.ndarray, codebook: np.ndarray) -> np.ndarray:
-    codebook_sq_norms = (codebook**2).sum(axis=1)
     codes = np.empty(len(vectors), dtype=np.int64)
     for start in range(0, len(vectors), _TRANSFORM_BATCH_SIZE):
-        batch = vectors[start : start + _TRANSFORM_BATCH_SIZE]
-        # `‖x‖²` is the same for all centroids, so it doesn't affect argmin
-        distances = codebook_sq_norms - 2 * batch @ codebook.T
+        # distances from coordinate differences: the expanded `‖x‖² - 2xc + ‖c‖²` loses precision for large offsets
+        distances = cdist(vectors[start : start + _TRANSFORM_BATCH_SIZE], codebook, metric="sqeuclidean")
         codes[start : start + _TRANSFORM_BATCH_SIZE] = distances.argmin(axis=1)
     return codes
 
@@ -195,7 +194,8 @@ def semantic_ids_to_item_features(
     Returns
     -------
     pd.DataFrame
-        Table with columns ``id``, ``feature``, ``value`` sorted by item and level, values are strings.
+        Table with columns ``id``, ``feature``, ``value``, values are strings.
+        Rows follow the order of `item_ids`, levels increase within each item.
 
     Examples
     --------
