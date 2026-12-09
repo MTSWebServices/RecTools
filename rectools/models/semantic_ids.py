@@ -45,6 +45,20 @@ def _nearest_centroids(vectors: np.ndarray, codebook: np.ndarray) -> np.ndarray:
     return codes
 
 
+def _kmeans_pp_init(data: np.ndarray, n_clusters: int, rng: np.random.Generator) -> np.ndarray:
+    # scipy `minit="++"` recomputes distances to all chosen centroids on each step, here they are updated incrementally
+    centroids = np.empty((n_clusters, data.shape[1]))
+    centroids[0] = data[rng.integers(len(data))]
+    min_dist = cdist(data, centroids[:1], metric="sqeuclidean").ravel()
+    for i in range(1, n_clusters):
+        total = min_dist.sum()
+        # all points coincide with chosen centroids: fall back to uniform choice
+        probs = min_dist / total if total > 0 else None
+        centroids[i] = data[rng.choice(len(data), p=probs)]
+        min_dist = np.minimum(min_dist, cdist(data, centroids[i : i + 1], metric="sqeuclidean").ravel())
+    return centroids
+
+
 class ResidualKMeansQuantizer:
     """
     Residual k-means quantizer that turns item embeddings into hierarchical semantic IDs.
@@ -128,7 +142,8 @@ class ResidualKMeansQuantizer:
         rng = np.random.default_rng(self.random_state)
         codebooks = []
         for _ in range(self.n_levels):
-            codebook, _ = kmeans2(residuals, self.codebook_size, iter=self.n_iter, minit="++", seed=rng)
+            init = _kmeans_pp_init(residuals, self.codebook_size, rng)
+            codebook, _ = kmeans2(residuals, init, iter=self.n_iter, minit="matrix", seed=rng)
             # kmeans2 labels are assigned before the last centroids update, so recompute nearest centroids
             residuals = residuals - codebook[_nearest_centroids(residuals, codebook)]
             codebooks.append(codebook)
