@@ -80,18 +80,18 @@ SASREC_PARAMS: tp.Dict[str, tp.Any] = {
     "epochs": 3,
 }
 
-# Selected on the validation week with `--tune` (see "LightGCN tuning" section of the report)
+# Selected on the validation week with `--max-users 20000 --tune` (see "LightGCN tuning" section of the report)
 LIGHTGCN_PARAMS: tp.Dict[str, tp.Any] = {
     "n_factors": 64,
     "lr": 1e-3,
     "regularization": 1e-4,
-    "epochs": 20,
-    "batch_size": 2048,
+    "epochs": 40,
+    "batch_size": 8192,
 }
 LIGHTGCN_TUNE_LAYERS = 3
 LIGHTGCN_TUNE_GRID: tp.Dict[str, tp.Sequence[int]] = {
     "epochs": (10, 20, 40),
-    "batch_size": (2048, 8192, 32768),
+    "batch_size": (8192, 32768),  # smaller batches take hours on full KION
 }
 
 
