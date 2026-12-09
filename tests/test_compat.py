@@ -12,6 +12,8 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import subprocess  # nosec
+import sys
 import typing as tp
 
 import pytest
@@ -24,6 +26,7 @@ from rectools.compat import (
     ItemToItemAnnRecommender,
     ItemToItemVisualApp,
     LightFMWrapperModel,
+    LightGCNModel,
     MetricsApp,
     SASRecModel,
     UserToItemAnnRecommender,
@@ -37,6 +40,7 @@ from rectools.models.rank.compat import TorchRanker
     (
         HSTUModel,
         DSSMModel,
+        LightGCNModel,
         SASRecModel,
         BERT4RecModel,
         ItemToItemAnnRecommender,
@@ -54,3 +58,17 @@ def test_raise_when_model_not_available(
 ) -> None:
     with pytest.raises(ImportError):
         model()
+
+
+def test_import_without_torch() -> None:
+    script = (
+        "import sys; sys.modules['torch'] = None; "
+        "from rectools.models import LightGCNModel\n"
+        "try:\n"
+        "    LightGCNModel()\n"
+        "except ImportError as e:\n"
+        "    assert 'rectools[torch]' in str(e), str(e)\n"
+        "else:\n"
+        "    raise AssertionError('ImportError expected')\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)  # nosec

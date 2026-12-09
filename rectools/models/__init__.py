@@ -1,4 +1,4 @@
-#  Copyright 2022-2025 MTS (Mobile Telesystems)
+#  Copyright 2022-2026 MTS (Mobile Telesystems)
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -31,6 +31,7 @@ Models
 `models.ImplicitBPRWrapperModel`
 `models.ImplicitItemKNNWrapperModel`
 `models.LightFMWrapperModel`
+`models.LightGCNModel`
 `models.PopularModel`
 `models.PopularInCategoryModel`
 `models.PureSVDModel`
@@ -56,11 +57,12 @@ except ImportError:  # pragma: no cover
 
 try:
     from .nn.dssm import DSSMModel
+    from .nn.lightgcn import LightGCNModel
     from .nn.transformers.bert4rec import BERT4RecModel
     from .nn.transformers.hstu import HSTUModel
     from .nn.transformers.sasrec import SASRecModel
 except ImportError:  # pragma: no cover
-    from ..compat import BERT4RecModel, DSSMModel, HSTUModel, SASRecModel  # type: ignore
+    from ..compat import BERT4RecModel, DSSMModel, HSTUModel, LightGCNModel, SASRecModel  # type: ignore
 
 
 __all__ = (
@@ -72,6 +74,7 @@ __all__ = (
     "ImplicitBPRWrapperModel",
     "ImplicitItemKNNWrapperModel",
     "LightFMWrapperModel",
+    "LightGCNModel",
     "PopularModel",
     "PopularInCategoryModel",
     "PureSVDModel",
