@@ -528,7 +528,7 @@ def load_item_text_embeddings(items: pd.DataFrame, data_dir: Path, device: str) 
 
 
 def encode_texts(texts: tp.List[str], device: str) -> np.ndarray:
-    from sentence_transformers import SentenceTransformer  # pylint: disable=import-outside-toplevel
+    from sentence_transformers import SentenceTransformer  # pylint: disable=import-outside-toplevel,import-error
 
     encoder = SentenceTransformer(TEXT_ENCODER, revision=TEXT_ENCODER_REVISION, device=torch_device(device))
     return encoder.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=True)
