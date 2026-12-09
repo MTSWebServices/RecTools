@@ -43,12 +43,15 @@ import io
 import itertools
 import json
 import os
+import sys
+import tempfile
 import time
 import typing as tp
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -513,32 +516,41 @@ def load_item_text_embeddings(items: pd.DataFrame, data_dir: Path, device: str) 
     path = data_dir / TEXT_EMBEDDINGS_FILE
     if path.exists():
         with np.load(path) as cache:
-            if str(cache["key"]) == key:
+            # files without the key (e.g. written by older code) are a cache miss
+            if "key" in cache.files and str(cache["key"]) == key:
                 print(f"Using item text embeddings from {path}")
                 return cache["item_ids"], cache["embeddings"]
 
-    from sentence_transformers import SentenceTransformer  # pylint: disable=import-outside-toplevel
-
     print(f"Computing item text embeddings with {TEXT_ENCODER} ...")
-    encoder = SentenceTransformer(TEXT_ENCODER, revision=TEXT_ENCODER_REVISION, device=torch_device(device))
-    embeddings = encoder.encode(texts.tolist(), batch_size=64, normalize_embeddings=True, show_progress_bar=True)
-    np.savez(path, item_ids=item_ids, embeddings=embeddings.astype(np.float32), key=key)
+    embeddings = encode_texts(texts.tolist(), device).astype(np.float32)
+    np.savez(path, item_ids=item_ids, embeddings=embeddings, key=key)
     return item_ids, embeddings
 
 
+def encode_texts(texts: tp.List[str], device: str) -> np.ndarray:
+    from sentence_transformers import SentenceTransformer  # pylint: disable=import-outside-toplevel
+
+    encoder = SentenceTransformer(TEXT_ENCODER, revision=TEXT_ENCODER_REVISION, device=torch_device(device))
+    return encoder.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=True)
+
+
 def prepare_semantic_ids(ctx: BenchmarkContext, args: argparse.Namespace) -> None:
-    """Fit the quantizer on text embeddings of train items and put their semantic IDs to `ctx.extras`."""
-    if not args.with_text_embeddings:
-        sid_models = [name for name in args.models if name in SID_MODEL_FACTORIES]
-        if sid_models:
-            raise ValueError(f"Models {sid_models} require `--with-text-embeddings`")
-        return
-    item_ids, embeddings = load_item_text_embeddings(ctx.items, ctx.data_dir, ctx.device)
-    # features of items absent in train would add them to the dataset as warm items
-    is_train_item = np.isin(item_ids, ctx.train[Columns.Item].unique())
-    quantizer = ResidualKMeansQuantizer(**QUANTIZER_PARAMS).fit(embeddings[is_train_item])
-    ctx.extras["sid_item_ids"] = item_ids[is_train_item]
-    ctx.extras["sid_codes"] = quantizer.transform(embeddings[is_train_item])
+    """Check that semantic IDs models are run with text embeddings, IDs themselves are built on first use."""
+    sid_models = [name for name in args.models if name in SID_MODEL_FACTORIES]
+    if sid_models and not args.with_text_embeddings:
+        raise ValueError(f"Models {sid_models} require `--with-text-embeddings`")
+
+
+def get_semantic_ids(ctx: BenchmarkContext) -> tp.Tuple[np.ndarray, np.ndarray]:
+    """Train item ids and their semantic IDs, the quantizer is fitted once per context when first needed."""
+    if "sid_codes" not in ctx.extras:
+        item_ids, embeddings = load_item_text_embeddings(ctx.items, ctx.data_dir, ctx.device)
+        # features of items absent in train would add them to the dataset as warm items
+        is_train_item = np.isin(item_ids, ctx.train[Columns.Item].unique())
+        quantizer = ResidualKMeansQuantizer(**QUANTIZER_PARAMS).fit(embeddings[is_train_item])
+        ctx.extras["sid_item_ids"] = item_ids[is_train_item]
+        ctx.extras["sid_codes"] = quantizer.transform(embeddings[is_train_item])
+    return ctx.extras["sid_item_ids"], ctx.extras["sid_codes"]
 
 
 def genre_features(ctx: BenchmarkContext) -> pd.DataFrame:
@@ -560,7 +572,8 @@ def make_sasrec_with_features(
         features, cat_features = genre_features(ctx), ["genre"]
     else:
         mode = tp.cast(tp.Literal["prefix", "unigram"], features_name.removeprefix("sid_"))
-        features = semantic_ids_to_item_features(ctx.extras["sid_item_ids"], ctx.extras["sid_codes"], mode=mode)
+        item_ids, codes = get_semantic_ids(ctx)
+        features = semantic_ids_to_item_features(item_ids.tolist(), codes, mode=mode)
         cat_features = SID_FEATURES
     dataset = Dataset.construct(ctx.train, item_features_df=features, cat_item_features=cat_features)
 
@@ -658,7 +671,51 @@ def self_check() -> None:
     gpu_lightgcn = make_lightgcn(1, BenchmarkContext(**{**vars(ctx), "device": "gpu"})).model
     gpu_config = gpu_lightgcn.get_config(simple_types=True)
     assert LightGCNModel.from_config(gpu_config).get_config(simple_types=True) == gpu_config
+
+    self_check_semantic_ids(events)
     print("Self-check passed")
+
+
+def self_check_semantic_ids(events: pd.DataFrame) -> None:
+    """Check text embeddings cache invalidation and lazy semantic IDs with mocked encoder and quantizer."""
+    items = pd.DataFrame({Columns.Item: [1, 2, 3], "title": ["a", "b", "c"]})
+    for text_field in TEXT_FIELDS[1:]:
+        items[text_field] = None
+    module = sys.modules[__name__]
+    with (
+        tempfile.TemporaryDirectory() as tmp_dir,
+        mock.patch.object(module, "encode_texts", side_effect=lambda texts, device: np.ones((len(texts), 2))) as encode,
+    ):
+        data_dir = Path(tmp_dir)
+        load_item_text_embeddings(items, data_dir, "cpu")
+        load_item_text_embeddings(items, data_dir, "cpu")
+        assert encode.call_count == 1
+        load_item_text_embeddings(items.assign(title=["a", "b", "changed"]), data_dir, "cpu")
+        assert encode.call_count == 2
+        np.savez(data_dir / TEXT_EMBEDDINGS_FILE, item_ids=items[Columns.Item], embeddings=np.ones((3, 2)))
+        load_item_text_embeddings(items, data_dir, "cpu")  # file without cache key
+        assert encode.call_count == 3
+
+    args = argparse.Namespace(
+        data_dir=Path("unused"), device="cpu", seed=0, with_text_embeddings=True, models=list(SID_MODEL_FACTORIES)
+    )
+    embeddings = (np.arange(3), np.zeros((3, 2)))
+    with (
+        mock.patch.object(module, "load_item_text_embeddings", return_value=embeddings),
+        mock.patch.object(module, "ResidualKMeansQuantizer") as quantizer,
+    ):
+        quantizer.return_value.fit.return_value.transform.return_value = np.zeros((2, 3), dtype=int)
+        ctx = make_context(events, items, args)
+        assert quantizer.call_count == 0  # contexts without semantic IDs models don't fit the quantizer
+        get_semantic_ids(ctx)
+        item_ids, _ = get_semantic_ids(ctx)
+        assert quantizer.call_count == 1 and item_ids.tolist() == [1, 2]
+    try:
+        make_context(events, items, argparse.Namespace(**{**vars(args), "with_text_embeddings": False}))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Semantic IDs models without `--with-text-embeddings` must fail")
 
 
 def main() -> None:
