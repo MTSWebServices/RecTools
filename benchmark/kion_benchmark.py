@@ -33,6 +33,7 @@ Data is downloaded automatically if not present.
 # pylint: disable=too-many-locals
 
 import argparse
+import contextlib
 import functools
 import io
 import itertools
@@ -50,6 +51,8 @@ import requests  # type: ignore[import-untyped]
 import torch
 from implicit.als import AlternatingLeastSquares
 from pytorch_lightning import Trainer, seed_everything
+from pytorch_lightning.accelerators import CPUAccelerator
+from threadpoolctl import threadpool_limits
 
 import rectools
 from rectools import Columns
@@ -145,12 +148,13 @@ def make_popular(ctx: BenchmarkContext) -> ModelRun:
 
 
 def make_ease(ctx: BenchmarkContext) -> ModelRun:
-    return ModelRun(EASEModel(regularization=500), Dataset.construct(ctx.train), {"regularization": 500})
+    model = EASEModel(regularization=500, recommend_use_gpu_ranking=ctx.device == "gpu")
+    return ModelRun(model, Dataset.construct(ctx.train), {"regularization": 500})
 
 
 def make_als(ctx: BenchmarkContext) -> ModelRun:
     params = {"factors": 64, "iterations": 10, "random_state": ctx.seed}
-    model = ImplicitALSWrapperModel(AlternatingLeastSquares(**params))
+    model = ImplicitALSWrapperModel(AlternatingLeastSquares(**params, use_gpu=ctx.device == "gpu"))
     return ModelRun(model, Dataset.construct(ctx.train), params)
 
 
@@ -178,8 +182,15 @@ def make_sasrec_ids(ctx: BenchmarkContext) -> ModelRun:
 
 def make_lightgcn(n_layers: int, ctx: BenchmarkContext) -> ModelRun:
     params = {**LIGHTGCN_PARAMS, **ctx.extras.get("lightgcn_params", {}), "n_layers": n_layers}
-    trainer_func = functools.partial(make_trainer, ctx.device, params["epochs"])
-    model = LightGCNModel(**params, get_trainer_func=trainer_func)
+    on_gpu = ctx.device == "gpu"
+
+    def cpu_trainer() -> Trainer:
+        return make_trainer("cpu", params["epochs"])
+
+    # Default trainer uses GPU and `params["epochs"]`, so the config round-trips.
+    # shortcut: on CPU the tuned `epochs` need a closure, its config path is not importable;
+    # add an accelerator parameter to LightGCN if CPU configs have to be reloaded.
+    model = LightGCNModel(**params, get_trainer_func=None if on_gpu else cpu_trainer, recommend_use_gpu_ranking=on_gpu)
     return ModelRun(model, Dataset.construct(ctx.train), params)
 
 
@@ -323,7 +334,10 @@ def evaluate_model(name: str, factory: ModelFactory, ctx: BenchmarkContext, test
     run = factory(ctx)
     print(f"[{name}] fit, params: {run.params}")
     start = time.perf_counter()
-    run.model.fit(run.dataset)
+    # Multithreaded BLAS slows down implicit CPU ALS; env variables are too late after numpy import
+    is_als = isinstance(run.model, ImplicitALSWrapperModel)
+    with threadpool_limits(limits=1, user_api="blas") if is_als else contextlib.nullcontext():
+        run.model.fit(run.dataset)
     fit_time = time.perf_counter() - start
 
     test_users = test[Columns.User].unique()
@@ -481,6 +495,19 @@ def self_check() -> None:
     assert sampled[Columns.User].nunique() == 2
     assert sampled.equals(sample_users(events.iloc[::-1], 2, seed=0).iloc[::-1])  # row order does not matter
     assert sample_users(events, None, seed=0) is events
+
+    ctx = BenchmarkContext(train=events, items=pd.DataFrame(), data_dir=Path(), device="cpu", seed=0)
+    # ALS ranking flag is True only for GPU implicit model
+    assert not tp.cast(ImplicitALSWrapperModel, make_als(ctx).model).recommend_use_gpu_ranking
+    assert not tp.cast(EASEModel, make_ease(ctx).model).recommend_use_gpu_ranking
+    lightgcn = tp.cast(LightGCNModel, make_lightgcn(1, ctx).model)
+    assert not lightgcn.recommend_use_gpu_ranking
+    assert lightgcn.get_trainer_func is not None
+    assert isinstance(lightgcn.get_trainer_func().accelerator, CPUAccelerator)
+    lightgcn.get_config(simple_types=True)
+    gpu_lightgcn = make_lightgcn(1, BenchmarkContext(**{**vars(ctx), "device": "gpu"})).model
+    gpu_config = gpu_lightgcn.get_config(simple_types=True)
+    assert LightGCNModel.from_config(gpu_config).get_config(simple_types=True) == gpu_config
     print("Self-check passed")
 
 
@@ -493,7 +520,6 @@ def main() -> None:
         return
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # for deterministic SASRec on GPU
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # for implicit ALS
     interactions, items = load_kion(args.data_dir)
     interactions = sample_users(interactions, args.max_users, args.seed)
     split = split_last_week(interactions)
