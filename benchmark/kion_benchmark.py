@@ -215,7 +215,9 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--models", nargs="+", choices=list(MODEL_FACTORIES), default=list(MODEL_FACTORIES), help="Models to run"
     )
-    parser.add_argument("--device", default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu")
+    parser.add_argument(
+        "--device", choices=("gpu", "cpu"), default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu"
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
     parser.add_argument("--tune", action="store_true", help="Tune LightGCN on the validation week before the test")
     parser.add_argument("--seed", type=int, default=SEED, help="Random seed for models and user sampling")

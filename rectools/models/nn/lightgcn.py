@@ -29,7 +29,7 @@ with warnings.catch_warnings():
     from pytorch_lightning import LightningModule, Trainer
 
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler, TensorDataset
 
 from rectools.dataset import Dataset
 
@@ -394,7 +394,8 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
             torch.from_numpy(ui_coo.row[pairs_mask].astype(np.int64)),
             torch.from_numpy(ui_coo.col[pairs_mask].astype(np.int64)),
         )
-        dataloader = DataLoader(train_data, batch_size=self.batch_size, shuffle=True)
+        sampler = BatchSampler(RandomSampler(train_data), self.batch_size, drop_last=False)
+        dataloader = DataLoader(train_data, batch_size=None, sampler=sampler)
 
         lightning_model = LightGCNLightningModule(ui_csr, self.n_factors, self.n_layers, self.lr, self.regularization)
         trainer.fit(lightning_model, dataloader)
