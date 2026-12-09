@@ -23,9 +23,11 @@ final test is never used for tuning.
 Usage:
     python benchmark/kion_benchmark.py --data-dir /path/to/kion --tune
     python benchmark/kion_benchmark.py --models popular ease --output /tmp/kion.md
+    python benchmark/kion_benchmark.py --max-users 20000 --tune --output /tmp/kion_smoke.md
     python benchmark/kion_benchmark.py --self-check
 
 Data is downloaded automatically if not present.
+`--max-users N` keeps N random users (by `--seed`) before the split for a quick smoke run.
 """
 
 # pylint: disable=too-many-locals
@@ -61,6 +63,7 @@ from rectools.models.nn.item_net import IdEmbeddingsItemNet, ItemNetBase
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BENCHMARK_DIR / "data" / "kion"
 DEFAULT_REPORT_PATH = BENCHMARK_DIR / "kion_report.md"
+FULL_RUN_COMMAND = "python benchmark/kion_benchmark.py --tune"
 
 KION_URL = "https://github.com/irsafilo/KION_DATASET/raw/f69775be31fa5779907cf0a92ddedb70037fb5ae/data_original.zip"
 KION_FILES = ("interactions.csv", "items.csv")
@@ -204,6 +207,10 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device", default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu")
     parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
     parser.add_argument("--tune", action="store_true", help="Tune LightGCN on the validation week before the test")
+    parser.add_argument("--seed", type=int, default=SEED, help="Random seed for models and user sampling")
+    parser.add_argument(
+        "--max-users", type=int, default=None, help="Keep only N random users before the split (smoke run)"
+    )
     parser.add_argument("--self-check", action="store_true", help="Run split and metrics self-checks and exit")
 
 
@@ -235,6 +242,15 @@ def load_kion(data_dir: Path) -> tp.Tuple[pd.DataFrame, pd.DataFrame]:
     interactions[Columns.Weight] = 1
     items = pd.read_csv(data_dir / "items.csv")
     return interactions[Columns.Interactions], items
+
+
+def sample_users(interactions: pd.DataFrame, max_users: tp.Optional[int], seed: int) -> pd.DataFrame:
+    """Keep interactions of `max_users` random users, deterministic for the seed. `None` keeps everybody."""
+    users = np.sort(interactions[Columns.User].unique())
+    if max_users is None or max_users >= len(users):
+        return interactions
+    sampled = np.random.default_rng(seed).choice(users, size=max_users, replace=False)
+    return interactions[interactions[Columns.User].isin(sampled)]
 
 
 @dataclass
@@ -295,7 +311,7 @@ def calc_benchmark_metrics(
 
 
 def make_context(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Namespace) -> BenchmarkContext:
-    ctx = BenchmarkContext(train=train, items=items, data_dir=args.data_dir, device=args.device, seed=SEED)
+    ctx = BenchmarkContext(train=train, items=items, data_dir=args.data_dir, device=args.device, seed=args.seed)
     for hook in PREPARE_HOOKS:
         hook(ctx, args)
     return ctx
@@ -390,14 +406,23 @@ def device_name(device: str) -> str:
     return "CPU"
 
 
-def make_report(ctx: BenchmarkContext, split: Split, results: tp.List[tp.Dict[str, tp.Any]]) -> str:
+def make_report(
+    ctx: BenchmarkContext, split: Split, results: tp.List[tp.Dict[str, tp.Any]], max_users: tp.Optional[int] = None
+) -> str:
+    smoke_note = (
+        f"> **Smoke run on {max_users} sampled users (`--max-users {max_users} --seed {ctx.seed}`), "
+        "not a full benchmark result.**\n"
+        f"> Full benchmark: `{FULL_RUN_COMMAND}`\n\n"
+        if max_users is not None
+        else ""
+    )
     metrics = pd.DataFrame(results).drop(columns="params")
     split_table = pd.DataFrame({"": list(split.info), "Value": [str(v) for v in split.info.values()]})
     params = "\n".join(f"| {r['model']} | `{r['params']}` |" for r in results)
     sections = "\n".join(section(ctx) for section in REPORT_SECTIONS)
     return f"""# KION benchmark
 
-- **Date:** {datetime.now():%Y-%m-%d %H:%M}
+{smoke_note}- **Date:** {datetime.now():%Y-%m-%d %H:%M}
 - **rectools:** {rectools.__version__}, **torch:** {torch.__version__}
 - **Device:** {device_name(ctx.device)}
 - **Seed:** {ctx.seed}
@@ -451,6 +476,11 @@ def self_check() -> None:
     reco = pd.DataFrame({Columns.User: [1], Columns.Item: [1], Columns.Rank: [1]})
     metrics = calc_benchmark_metrics(reco, test, events, np.array([1, 2, 3]))
     assert metrics[f"MAP@{K}"] == 0.5 and metrics[f"Recall@{K}"] == 0.5
+
+    sampled = sample_users(events, 2, seed=0)
+    assert sampled[Columns.User].nunique() == 2
+    assert sampled.equals(sample_users(events.iloc[::-1], 2, seed=0).iloc[::-1])  # row order does not matter
+    assert sample_users(events, None, seed=0) is events
     print("Self-check passed")
 
 
@@ -465,6 +495,7 @@ def main() -> None:
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # for deterministic SASRec on GPU
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # for implicit ALS
     interactions, items = load_kion(args.data_dir)
+    interactions = sample_users(interactions, args.max_users, args.seed)
     split = split_last_week(interactions)
     print(f"Split: {split.info}")
 
@@ -482,7 +513,7 @@ def main() -> None:
     ctx.extras.update(extras)
     results = [evaluate_model(name, MODEL_FACTORIES[name], ctx, split.test) for name in args.models]
 
-    args.output.write_text(make_report(ctx, split, results))
+    args.output.write_text(make_report(ctx, split, results, args.max_users))
     print(f"Report written to {args.output}")
 
 
