@@ -99,6 +99,14 @@ class TestResidualKMeansQuantizer:
         )
         np.testing.assert_array_equal(quantizer.codebooks[1], expected_second)
 
+    def test_quantizer_codes_with_large_common_offset(self) -> None:
+        embeddings = (1e9 + np.arange(8, dtype=float)).reshape(-1, 1)
+        quantizer = ResidualKMeansQuantizer(n_levels=1, codebook_size=2, random_state=42).fit(embeddings)
+        codes = quantizer.transform(embeddings)
+        np.testing.assert_array_equal(codes[:, 0], np.abs(embeddings - quantizer.codebooks[0].ravel()).argmin(axis=1))
+        assert codes[:4, 0].tolist() == [codes[0, 0]] * 4
+        assert codes[4:, 0].tolist() == [1 - codes[0, 0]] * 4
+
     def test_quantizer_reconstruction_error_does_not_grow(self, embeddings: np.ndarray) -> None:
         quantizer = ResidualKMeansQuantizer(n_levels=4, codebook_size=16, random_state=1).fit(embeddings)
         codes = quantizer.transform(embeddings)
