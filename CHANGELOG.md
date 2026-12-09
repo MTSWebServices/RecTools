@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
-- `LightGCNModel` graph collaborative filtering model with BPR loss, configs and serialization support
-- KION benchmark script `benchmark/kion_benchmark.py` comparing RecTools models on a time-based split
+- `LightGCNModel` graph collaborative filtering model with BPR loss, configs and serialization support ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
+- KION benchmark script `benchmark/kion_benchmark.py` comparing RecTools models on a time-based split ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
 
 ### Changed
-- `TrainerCallable` and `TrainerCallableSerialized` moved to `rectools.models.nn.utils`, still importable from `rectools.models.nn.transformers.base`
+- `TrainerCallable` and `TrainerCallableSerialized` moved to `rectools.models.nn.utils`, still importable from `rectools.models.nn.transformers.base` ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
 
 
 ## [0.19.0] - 11.06.2026
