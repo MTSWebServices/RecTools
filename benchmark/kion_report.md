@@ -1,9 +1,6 @@
 # KION benchmark
 
-> **Smoke run on 20000 sampled users (`--max-users 20000 --seed 42`), not a full benchmark result.**
-> Full benchmark: `python benchmark/kion_benchmark.py --tune`
-
-- **Date:** 2026-12-09 20:14
+- **Date:** 2026-12-15 12:31
 - **rectools:** 0.19.0, **torch:** 2.10.0+cu128
 - **Device:** NVIDIA GeForce RTX 4080 SUPER
 - **Seed:** 42
@@ -20,26 +17,26 @@ Every user from filtered test is a target user, users without recommendations ge
 |---|---|
 | test_start | 2021-08-16 00:00:00 |
 | test_end | 2021-08-23 00:00:00 |
-| train_interactions | 104483 |
-| train_users | 18819 |
-| train_items | 6282 |
-| test_interactions | 5872 |
-| test_users_before_filtering | 3425 |
-| cold_test_users | 1181 |
-| test_users | 2203 |
+| train_interactions | 5051815 |
+| train_users | 906071 |
+| train_items | 15577 |
+| test_interactions | 298878 |
+| test_users_before_filtering | 167348 |
+| cold_test_users | 56108 |
+| test_users | 110076 |
 
 ## Results (test week)
 
 | model | MAP@10 | Recall@10 | NDCG@10 | MeanInvUserFreq@10 | Serendipity@10 | CatalogCoverage@10 | fit_time_s | reco_time_s | target_users | users_with_reco |
 |---|---|---|---|---|---|---|---|---|---|---|
-| popular | 0.08752 | 0.1768 | 0.04554 | 3.724 | 5.398e-06 | 0.004616 | 0.001954 | 0.01261 | 2203 | 2203 |
-| ease | 0.07057 | 0.1608 | 0.03922 | 5.383 | 0.0001066 | 0.1492 | 0.9832 | 0.06762 | 2203 | 2203 |
-| als | 0.01933 | 0.05159 | 0.0138 | 7.048 | 0.00014 | 0.06033 | 0.1098 | 0.01803 | 2203 | 2203 |
-| sasrec_ids | 0.09657 | 0.1892 | 0.04935 | 3.898 | 1.593e-05 | 0.009233 | 8.812 | 0.1332 | 2203 | 2199 |
-| lightgcn_0 | 0.06143 | 0.1393 | 0.03395 | 4.906 | 3.13e-05 | 0.1062 | 1.338 | 0.01854 | 2203 | 2203 |
-| lightgcn_1 | 0.08843 | 0.1803 | 0.04568 | 3.966 | 1.26e-05 | 0.04903 | 1.366 | 0.01865 | 2203 | 2203 |
-| lightgcn_2 | 0.08671 | 0.1729 | 0.04485 | 3.879 | 7.284e-06 | 0.03343 | 1.391 | 0.01793 | 2203 | 2203 |
-| lightgcn_3 | 0.08522 | 0.1693 | 0.04409 | 3.844 | 6.669e-06 | 0.02451 | 1.419 | 0.01804 | 2203 | 2203 |
+| popular | 0.08011 | 0.1661 | 0.04161 | 3.716 | 2.19e-06 | 0.002375 | 0.2304 | 0.6071 | 110076 | 110076 |
+| ease | 0.03732 | 0.1056 | 0.02397 | 7.602 | 0.000261 | 0.3605 | 20.86 | 50.11 | 110076 | 110076 |
+| als | 0.02006 | 0.04956 | 0.01461 | 7.138 | 8.617e-05 | 0.02754 | 3.782 | 0.6373 | 110076 | 110076 |
+| sasrec_ids | 0.09381 | 0.1953 | 0.0492 | 4.441 | 4.908e-05 | 0.02998 | 834.1 | 6.42 | 110076 | 110076 |
+| lightgcn_0 | 0.02196 | 0.1107 | 0.01852 | 5.154 | 1.765e-05 | 0.0321 | 45.64 | 0.5843 | 110076 | 110076 |
+| lightgcn_1 | 0.07751 | 0.1612 | 0.04165 | 4.921 | 1.858e-05 | 0.04083 | 10.08 | 0.5794 | 110076 | 110076 |
+| lightgcn_2 | 0.08757 | 0.179 | 0.0457 | 4.085 | 1.521e-05 | 0.03101 | 97.58 | 0.5863 | 110076 | 110076 |
+| lightgcn_3 | 0.08617 | 0.1742 | 0.04444 | 3.946 | 1.082e-05 | 0.01753 | 99.44 | 0.5822 | 110076 | 110076 |
 
 ## Hyperparameters
 
@@ -49,25 +46,34 @@ Every user from filtered test is a target user, users without recommendations ge
 | ease | `{'regularization': 500}` |
 | als | `{'factors': 64, 'iterations': 10, 'random_state': 42}` |
 | sasrec_ids | `{'loss': 'softmax', 'item_net_block_types': 'IdEmbeddingsItemNet', 'deterministic': True, 'epochs': 3}` |
-| lightgcn_0 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 0}` |
-| lightgcn_1 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 1}` |
-| lightgcn_2 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 2}` |
-| lightgcn_3 | `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 40, 'batch_size': 8192, 'n_layers': 3}` |
+| lightgcn_0 | `{'n_factors': 64, 'lr': 0.01, 'regularization': 0.1, 'epochs': 14, 'batch_size': 32768, 'n_layers': 0}` |
+| lightgcn_1 | `{'n_factors': 64, 'lr': 0.01, 'regularization': 0.1, 'epochs': 2, 'batch_size': 32768, 'n_layers': 1}` |
+| lightgcn_2 | `{'n_factors': 64, 'lr': 0.01, 'regularization': 0.1, 'epochs': 17, 'batch_size': 32768, 'n_layers': 2}` |
+| lightgcn_3 | `{'n_factors': 64, 'lr': 0.01, 'regularization': 0.1, 'epochs': 15, 'batch_size': 32768, 'n_layers': 3}` |
 
-## LightGCN tuning (validation week)
+## LightGCN ablation (validation week)
 
-Grid over `epochs` and `batch_size` for `n_layers=3`, the best by MAP@10 is used for all `n_layers`.
-Validation: the same split applied to train, {'test_start': Timestamp('2021-08-09 00:00:00'), 'test_end': Timestamp('2021-08-16 00:00:00'), 'train_interactions': 96193, 'train_users': 17763, 'train_items': 6116, 'test_interactions': 5691, 'test_users_before_filtering': 3309, 'cold_test_users': 1056, 'test_users': 2164}.
+Base config `{'n_factors': 64, 'lr': 0.01, 'regularization': 0.1, 'batch_size': 32768, 'n_layers': 2}`, every other row changes one parameter. Each variant is trained for 20 epochs and evaluated after every epoch, metrics are shown for the best epoch by MAP@10.
+Validation: the same split applied to train, {'test_start': Timestamp('2021-08-09 00:00:00'), 'test_end': Timestamp('2021-08-16 00:00:00'), 'train_interactions': 4649162, 'train_users': 850489, 'train_items': 15415, 'test_interactions': 279422, 'test_users_before_filtering': 160794, 'cold_test_users': 55582, 'test_users': 103511}.
 
-| epochs | batch_size | MAP@10 | Recall@10 | NDCG@10 | fit_time_s |
-|---|---|---|---|---|---|
-| 10 | 8192 | 0.08505 | 0.1812 | 0.04235 | 0.5603 |
-| 10 | 32768 | 0.08349 | 0.1837 | 0.04184 | 0.2312 |
-| 20 | 8192 | 0.08528 | 0.1807 | 0.04219 | 0.7015 |
-| 20 | 32768 | 0.08434 | 0.1812 | 0.042 | 0.3988 |
-| 40 | 8192 | 0.08534 | 0.1808 | 0.04236 | 1.341 |
-| 40 | 32768 | 0.08478 | 0.181 | 0.04217 | 0.7717 |
+| changed | n_layers | n_factors | lr | regularization | batch_size | best_epoch | MAP@10 | Recall@10 | NDCG@10 | CatalogCoverage@10 | MAP@10_last |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| base | 2 | 64 | 0.01 | 0.1 | 32768 | 17 | 0.09144 | 0.1843 | 0.04653 | 0.02971 | 0.09013 |
+| n_layers=0 | 0 | 64 | 0.01 | 0.1 | 32768 | 14 | 0.05949 | 0.1149 | 0.02973 | 0.03224 | 0.02978 |
+| n_layers=1 | 1 | 64 | 0.01 | 0.1 | 32768 | 2 | 0.08271 | 0.1703 | 0.04287 | 0.03834 | 0.08223 |
+| n_layers=3 | 3 | 64 | 0.01 | 0.1 | 32768 | 15 | 0.08899 | 0.1754 | 0.04482 | 0.01959 | 0.08744 |
+| n_layers=4 | 4 | 64 | 0.01 | 0.1 | 32768 | 14 | 0.0865 | 0.1726 | 0.04369 | 0.01427 | 0.08551 |
+| n_factors=32 | 2 | 32 | 0.01 | 0.1 | 32768 | 18 | 0.09134 | 0.1841 | 0.04638 | 0.02751 | 0.09076 |
+| n_factors=128 | 2 | 128 | 0.01 | 0.1 | 32768 | 13 | 0.09172 | 0.1832 | 0.04647 | 0.03257 | 0.09064 |
+| regularization=0.0001 | 2 | 64 | 0.01 | 0.0001 | 32768 | 1 | 0.09013 | 0.1816 | 0.04585 | 0.01765 | 0.06771 |
+| regularization=0.03 | 2 | 64 | 0.01 | 0.03 | 32768 | 11 | 0.09071 | 0.1873 | 0.04733 | 0.06169 | 0.08973 |
+| regularization=0.3 | 2 | 64 | 0.01 | 0.3 | 32768 | 2 | 0.08527 | 0.1715 | 0.043 | 0.009406 | 0.08371 |
+| lr=0.001 | 2 | 64 | 0.001 | 0.1 | 32768 | 14 | 0.08467 | 0.1684 | 0.04261 | 0.01142 | 0.08382 |
+| lr=0.003 | 2 | 64 | 0.003 | 0.1 | 32768 | 20 | 0.08935 | 0.18 | 0.0455 | 0.01888 | 0.08935 |
+| batch_size=16384 | 2 | 64 | 0.01 | 0.1 | 16384 | 8 | 0.09082 | 0.1819 | 0.04622 | 0.02932 | 0.08952 |
+| batch_size=65536 | 2 | 64 | 0.01 | 0.1 | 65536 | 20 | 0.09109 | 0.1834 | 0.04639 | 0.02802 | 0.09109 |
+| seed=43 | 2 | 64 | 0.01 | 0.1 | 32768 | 12 | 0.09129 | 0.1827 | 0.04639 | 0.02841 | 0.09038 |
 
-Popular on the same validation week: MAP@10 = 0.08428.
+Popular on the same validation week: MAP@10 = 0.08261.
 
-Selected: `{'epochs': 40, 'batch_size': 8192}`
+Epochs used on the test week: `{2: 17, 0: 14, 1: 2, 3: 15, 4: 14}`

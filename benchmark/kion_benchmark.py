@@ -17,7 +17,8 @@
 Split: the last 7 full days go to test, everything before goes to train.
 Test is filtered from cold users, cold items and pairs already seen in train.
 Users without recommendations stay in test with zero metrics.
-LightGCN `epochs` and `batch_size` are tuned on the previous week inside train (`--tune`),
+With `--tune` LightGCN ablation runs on the previous week inside train: the base config and one-parameter
+changes, each evaluated after every epoch. The best epoch per `n_layers` is used on the test week,
 final test is never used for tuning.
 
 Usage:
@@ -36,7 +37,6 @@ import argparse
 import contextlib
 import functools
 import io
-import itertools
 import os
 import time
 import typing as tp
@@ -50,7 +50,7 @@ import pandas as pd
 import requests  # type: ignore[import-untyped]
 import torch
 from implicit.als import AlternatingLeastSquares
-from pytorch_lightning import Trainer, seed_everything
+from pytorch_lightning import Callback, LightningModule, Trainer, seed_everything
 from pytorch_lightning.accelerators import CPUAccelerator
 from threadpoolctl import threadpool_limits
 
@@ -83,18 +83,24 @@ SASREC_PARAMS: tp.Dict[str, tp.Any] = {
     "epochs": 3,
 }
 
-# Selected on the validation week with `--max-users 20000 --tune` (see "LightGCN tuning" section of the report)
+# Selected on the validation week of full KION (see "LightGCN ablation" section of the report)
 LIGHTGCN_PARAMS: tp.Dict[str, tp.Any] = {
     "n_factors": 64,
-    "lr": 1e-3,
-    "regularization": 1e-4,
-    "epochs": 40,
-    "batch_size": 8192,
+    "lr": 1e-2,
+    "regularization": 1e-1,
+    "epochs": 20,
+    "batch_size": 32768,
 }
-LIGHTGCN_TUNE_LAYERS = 3
-LIGHTGCN_TUNE_GRID: tp.Dict[str, tp.Sequence[int]] = {
-    "epochs": (10, 20, 40),
-    "batch_size": (8192, 32768),  # smaller batches take hours on full KION
+LIGHTGCN_TUNE_LAYERS = 2
+LIGHTGCN_TUNE_MAX_EPOCHS = 20
+# Changes of the base config, one parameter at a time
+LIGHTGCN_ABLATION: tp.Dict[str, tp.Sequence[tp.Any]] = {
+    "n_layers": (0, 1, 3, 4),
+    "n_factors": (32, 128),
+    "regularization": (1e-4, 3e-2, 3e-1),
+    "lr": (1e-3, 3e-3),
+    "batch_size": (16384, 65536),
+    "seed": (43,),  # the same base config, shows the noise level
 }
 
 
@@ -128,9 +134,12 @@ PrepareHook = tp.Callable[[BenchmarkContext, argparse.Namespace], None]
 ReportSection = tp.Callable[[BenchmarkContext], str]
 
 
-def make_trainer(device: str, epochs: int, deterministic: bool = False) -> Trainer:
+def make_trainer(
+    device: str, epochs: int, deterministic: bool = False, callbacks: tp.Optional[tp.List[Callback]] = None
+) -> Trainer:
     """Lightning trainer for torch models without logging and checkpoints."""
     return Trainer(
+        callbacks=callbacks,
         max_epochs=epochs,
         min_epochs=epochs,
         deterministic=deterministic,
@@ -148,7 +157,8 @@ def make_popular(ctx: BenchmarkContext) -> ModelRun:
 
 
 def make_ease(ctx: BenchmarkContext) -> ModelRun:
-    model = EASEModel(regularization=500, recommend_use_gpu_ranking=ctx.device == "gpu")
+    # GPU ranking converts the sparse users x items matrix to dense: more than 16 GB of RAM for full KION test users
+    model = EASEModel(regularization=500, recommend_use_gpu_ranking=False)
     return ModelRun(model, Dataset.construct(ctx.train), {"regularization": 500})
 
 
@@ -181,7 +191,8 @@ def make_sasrec_ids(ctx: BenchmarkContext) -> ModelRun:
 
 
 def make_lightgcn(n_layers: int, ctx: BenchmarkContext) -> ModelRun:
-    params = {**LIGHTGCN_PARAMS, **ctx.extras.get("lightgcn_params", {}), "n_layers": n_layers}
+    epochs = ctx.extras.get("lightgcn_epochs", {}).get(n_layers, LIGHTGCN_PARAMS["epochs"])
+    params = {**LIGHTGCN_PARAMS, "n_layers": n_layers, "epochs": epochs}
     on_gpu = ctx.device == "gpu"
 
     def cpu_trainer() -> Trainer:
@@ -370,16 +381,65 @@ def evaluate_on_validation(
     return evaluate_model(name, factory, ctx, val_split.test)
 
 
+class ValidationCallback(Callback):
+    """Evaluate LightGCN on the validation week after every training epoch."""
+
+    def __init__(self, model: LightGCNModel, dataset: Dataset, test: pd.DataFrame, train: pd.DataFrame) -> None:
+        self.model = model
+        self.dataset = dataset
+        self.test = test
+        self.train = train
+        self.history: tp.List[tp.Dict[str, float]] = []
+
+    def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        with torch.no_grad():
+            user_embeddings, item_embeddings = pl_module()
+        # `fit` sets embeddings only at the end, setting them here lets `recommend` be reused
+        self.model.user_embeddings = user_embeddings.detach().cpu().numpy()
+        self.model.item_embeddings = item_embeddings.detach().cpu().numpy()
+        self.model.is_fitted = True
+        test_users = self.test[Columns.User].unique()
+        reco = self.model.recommend(test_users, self.dataset, k=K, filter_viewed=True)
+        metrics = calc_benchmark_metrics(reco, self.test, self.train, self.train[Columns.Item].unique())
+        self.history.append({"epoch": trainer.current_epoch + 1, **metrics})
+
+
 def tune_lightgcn(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
-    """Grid search over LightGCN `epochs` and `batch_size` on the validation week."""
+    """Ablation of LightGCN on the validation week: base config and one-parameter changes, best epoch by MAP."""
     val_split = split_last_week(train)
     ctx = make_context(val_split.train, items, args)
+    variants: tp.List[tp.Dict[str, tp.Any]] = [{}]
+    variants += [{name: value} for name, values in LIGHTGCN_ABLATION.items() for value in values]
+    metric_names = [f"MAP@{K}", f"Recall@{K}", f"NDCG@{K}", f"CatalogCoverage@{K}"]
     results = []
-    for epochs, batch_size in itertools.product(*LIGHTGCN_TUNE_GRID.values()):
-        ctx.extras["lightgcn_params"] = {"epochs": epochs, "batch_size": batch_size}
-        factory = functools.partial(make_lightgcn, LIGHTGCN_TUNE_LAYERS)
-        result = evaluate_model(f"lightgcn_{LIGHTGCN_TUNE_LAYERS}", factory, ctx, val_split.test)
-        results.append({"epochs": epochs, "batch_size": batch_size, **result})
+    for changes in variants:
+        changed = ", ".join(f"{name}={value}" for name, value in changes.items()) or "base"
+        changes = dict(changes)
+        seed_everything(changes.pop("seed", ctx.seed), workers=True)
+        params = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS, **changes, "epochs": LIGHTGCN_TUNE_MAX_EPOCHS}
+        dataset = Dataset.construct(ctx.train)
+        callbacks: tp.List[Callback] = []  # filled after the model is created, the trainer is built in `fit`
+        model = LightGCNModel(
+            **params,
+            recommend_use_gpu_ranking=ctx.device == "gpu",
+            get_trainer_func=functools.partial(make_trainer, ctx.device, LIGHTGCN_TUNE_MAX_EPOCHS, callbacks=callbacks),
+        )
+        callback = ValidationCallback(model, dataset, val_split.test, ctx.train)
+        callbacks.append(callback)
+        print(f"[lightgcn ablation] {changed}, params: {params}")
+        model.fit(dataset)
+
+        history = pd.DataFrame(callback.history)
+        best = history.loc[history[f"MAP@{K}"].idxmax()]
+        result = {
+            "changed": changed,
+            **{name: params[name] for name in ("n_layers", "n_factors", "lr", "regularization", "batch_size")},
+            "best_epoch": int(best["epoch"]),
+            **{name: float(best[name]) for name in metric_names},
+            f"MAP@{K}_last": float(history[f"MAP@{K}"].iloc[-1]),
+        }
+        print(f"[lightgcn ablation] {changed}: {result}")
+        results.append(result)
     return pd.DataFrame(results)
 
 
@@ -397,23 +457,25 @@ def format_table(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-def lightgcn_tuning_section(ctx: BenchmarkContext) -> str:
-    tuning = ctx.extras.get("lightgcn_tuning")
-    if tuning is None:
+def lightgcn_ablation_section(ctx: BenchmarkContext) -> str:
+    ablation = ctx.extras.get("lightgcn_ablation")
+    if ablation is None:
         return ""
-    columns = ["epochs", "batch_size", f"MAP@{K}", f"Recall@{K}", f"NDCG@{K}", "fit_time_s"]
+    base = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS}
+    base.pop("epochs")
     return (
-        "## LightGCN tuning (validation week)\n\n"
-        f"Grid over `epochs` and `batch_size` for `n_layers={LIGHTGCN_TUNE_LAYERS}`, "
-        f"the best by MAP@{K} is used for all `n_layers`.\n"
+        "## LightGCN ablation (validation week)\n\n"
+        f"Base config `{base}`, every other row changes one parameter. "
+        f"Each variant is trained for {LIGHTGCN_TUNE_MAX_EPOCHS} epochs and evaluated after every epoch, "
+        f"metrics are shown for the best epoch by MAP@{K}.\n"
         f"Validation: the same split applied to train, {ctx.extras['validation_info']}.\n\n"
-        f"{format_table(tuning[columns])}\n\n"
+        f"{format_table(ablation)}\n\n"
         f"Popular on the same validation week: MAP@{K} = {ctx.extras['validation_popular'][f'MAP@{K}']:.4g}.\n\n"
-        f"Selected: `{ctx.extras['lightgcn_params']}`\n"
+        f"Epochs used on the test week: `{ctx.extras['lightgcn_epochs']}`\n"
     )
 
 
-REPORT_SECTIONS.append(lightgcn_tuning_section)
+REPORT_SECTIONS.append(lightgcn_ablation_section)
 
 
 def device_name(device: str) -> str:
@@ -529,13 +591,13 @@ def main() -> None:
 
     extras: tp.Dict[str, tp.Any] = {}
     if args.tune:
-        tuning = tune_lightgcn(split.train, items, args)
-        best = tuning.sort_values(f"MAP@{K}", ascending=False).iloc[0]
-        extras["lightgcn_params"] = {"epochs": int(best["epochs"]), "batch_size": int(best["batch_size"])}
-        extras["lightgcn_tuning"] = tuning
+        ablation = tune_lightgcn(split.train, items, args)
+        layers_rows = ablation[(ablation["changed"] == "base") | ablation["changed"].str.startswith("n_layers=")]
+        extras["lightgcn_ablation"] = ablation
+        extras["lightgcn_epochs"] = {int(row.n_layers): int(row.best_epoch) for row in layers_rows.itertuples()}
         extras["validation_info"] = split_last_week(split.train).info
         extras["validation_popular"] = evaluate_on_validation("popular", make_popular, split.train, items, args)
-        print(f"LightGCN tuning:\n{tuning[['epochs', 'batch_size', f'MAP@{K}']]}")
+        print(f"LightGCN ablation:\n{ablation[['changed', 'best_epoch', f'MAP@{K}', f'MAP@{K}_last']]}")
 
     ctx = make_context(split.train, items, args)
     ctx.extras.update(extras)
