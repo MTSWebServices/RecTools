@@ -36,6 +36,7 @@ Data is downloaded automatically if not present.
 import argparse
 import contextlib
 import functools
+import gc
 import io
 import os
 import time
@@ -87,7 +88,7 @@ SASREC_PARAMS: tp.Dict[str, tp.Any] = {
 LIGHTGCN_PARAMS: tp.Dict[str, tp.Any] = {
     "n_factors": 64,
     "lr": 1e-2,
-    "regularization": 1e-1,
+    "regularization": 3e-2,
     "epochs": 20,
     "batch_size": 32768,
 }
@@ -97,7 +98,7 @@ LIGHTGCN_TUNE_MAX_EPOCHS = 20
 LIGHTGCN_ABLATION: tp.Dict[str, tp.Sequence[tp.Any]] = {
     "n_layers": (0, 1, 3, 4),
     "n_factors": (32, 128),
-    "regularization": (1e-4, 3e-2, 3e-1),
+    "regularization": (1e-4, 1e-2, 1e-1),
     "lr": (1e-3, 3e-3),
     "batch_size": (16384, 65536),
     "seed": (43,),  # the same base config, shows the noise level
@@ -411,13 +412,13 @@ def tune_lightgcn(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Names
     variants: tp.List[tp.Dict[str, tp.Any]] = [{}]
     variants += [{name: value} for name, values in LIGHTGCN_ABLATION.items() for value in values]
     metric_names = [f"MAP@{K}", f"Recall@{K}", f"NDCG@{K}", f"CatalogCoverage@{K}"]
+    dataset = Dataset.construct(ctx.train)
     results = []
     for changes in variants:
         changed = ", ".join(f"{name}={value}" for name, value in changes.items()) or "base"
         changes = dict(changes)
         seed_everything(changes.pop("seed", ctx.seed), workers=True)
         params = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS, **changes, "epochs": LIGHTGCN_TUNE_MAX_EPOCHS}
-        dataset = Dataset.construct(ctx.train)
         callbacks: tp.List[Callback] = []  # filled after the model is created, the trainer is built in `fit`
         model = LightGCNModel(
             **params,
@@ -440,6 +441,8 @@ def tune_lightgcn(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Names
         }
         print(f"[lightgcn ablation] {changed}: {result}")
         results.append(result)
+        # Model, callback and trainer reference each other: without this every variant keeps about 1 GB of RAM
+        gc.collect()
     return pd.DataFrame(results)
 
 
