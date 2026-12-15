@@ -188,6 +188,27 @@ class TestLightGCNLightningModule:
         for user in range(ui_csr.shape[0]):
             assert set(negatives[users == user]) == set(np.flatnonzero(dense[user] == 0))
 
+    def test_positives_are_from_user_interactions(self, ui_csr: sparse.csr_matrix) -> None:
+        module = self.make_module(ui_csr, n_layers=1)
+
+        users, positives = (tensor.numpy() for tensor in module.sample_positives(10000))
+
+        dense = ui_csr.toarray()
+        assert (dense[users, positives] == 1).all()
+        # every item of every user can be sampled
+        for user in range(ui_csr.shape[0]):
+            assert set(positives[users == user]) == set(np.flatnonzero(dense[user]))
+
+    def test_users_are_sampled_uniformly(self) -> None:
+        # u0 has 1 item, u1 has 3 items, u2 has the whole catalog, u3 has no interactions
+        ui_csr = sparse.csr_matrix(np.array([[1, 0, 0, 0], [1, 1, 1, 0], [1, 1, 1, 1], [0, 0, 0, 0]], dtype=np.float32))
+        module = self.make_module(ui_csr, n_layers=1)
+
+        users, _ = module.sample_positives(100000)
+
+        assert set(users.tolist()) == {0, 1}
+        assert (users == 0).float().mean().item() == pytest.approx(0.5, abs=0.01)
+
 
 class TestLightGCNModel:
     @staticmethod
@@ -311,6 +332,28 @@ class TestLightGCNModel:
         interactions = interactions[interactions[Columns.User].isin([10, 20])]
         with pytest.raises(ValueError, match="No user-item pairs"):
             make_model().fit(Dataset.construct(interactions))
+
+    def test_epoch_has_ceil_of_pairs_by_batch_size_steps(self) -> None:
+        n_pairs = DATASET.get_user_item_matrix(include_weights=False).nnz
+        batch_size = 5
+        trainers: tp.List[Trainer] = []
+
+        def get_trainer() -> Trainer:
+            trainer = Trainer(
+                max_epochs=1,
+                accelerator="cpu",
+                devices=1,
+                enable_checkpointing=False,
+                enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
+            )
+            trainers.append(trainer)
+            return trainer
+
+        LightGCNModel(n_factors=4, n_layers=1, batch_size=batch_size, get_trainer_func=get_trainer).fit(DATASET)
+
+        assert trainers[0].global_step == int(np.ceil(n_pairs / batch_size))
 
     def test_default_trainer(self) -> None:
         model = LightGCNModel(n_factors=4, n_layers=1, epochs=1, recommend_use_gpu_ranking=False).fit(DATASET)

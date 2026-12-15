@@ -29,7 +29,7 @@ with warnings.catch_warnings():
     from pytorch_lightning import LightningModule, Trainer
 
 from torch import nn
-from torch.utils.data import BatchSampler, DataLoader, RandomSampler, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset
 
 from rectools.dataset import Dataset
 
@@ -141,6 +141,16 @@ class LightGCNLightningModule(LightningModule):
         keys = np.unique(ui_coo.row.astype(np.int64) * self.n_items + ui_coo.col)
         self.register_buffer("positive_keys", torch.from_numpy(keys), persistent=False)
 
+        # Users with no interactions or with the whole catalog (no valid negatives) are not sampled
+        degrees = np.diff(ui_csr.indptr)
+        trainable_users = np.flatnonzero((degrees > 0) & (degrees < self.n_items))
+        self.indptr: torch.Tensor
+        self.indices: torch.Tensor
+        self.trainable_users: torch.Tensor
+        self.register_buffer("indptr", torch.from_numpy(ui_csr.indptr.astype(np.int64)), persistent=False)
+        self.register_buffer("indices", torch.from_numpy(ui_csr.indices.astype(np.int64)), persistent=False)
+        self.register_buffer("trainable_users", torch.from_numpy(trainable_users.astype(np.int64)), persistent=False)
+
     def forward(self) -> tp.Tuple[torch.Tensor, torch.Tensor]:  # pylint: disable=arguments-differ
         """Return final user and item embeddings: mean of embeddings of layers ``0..n_layers``."""
         layer = self.embeddings.weight
@@ -152,6 +162,18 @@ class LightGCNLightningModule(LightningModule):
             total = total + layer
         final = total / (self.n_layers + 1)
         return final[: self.n_users], final[self.n_users :]
+
+    def sample_positives(self, n: int) -> tp.Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Sample `n` user-item pairs: user uniformly with replacement among trainable users,
+        then positive item uniformly among items of this user.
+        """
+        device = self.trainable_users.device
+        users = self.trainable_users[torch.randint(0, self.trainable_users.numel(), (n,), device=device)]
+        starts = self.indptr[users]
+        # Integer modulo keeps offsets strictly below degree, its bias is at most degree / 2^62
+        offsets = torch.randint(0, 2**62, (n,), device=device) % (self.indptr[users + 1] - starts)
+        return users, self.indices[starts + offsets]
 
     def sample_negatives(self, users: torch.Tensor) -> torch.Tensor:
         """Sample one item per user uniformly among items the user did not interact with."""
@@ -183,10 +205,11 @@ class LightGCNLightningModule(LightningModule):
         return bpr + self.regularization * reg
 
     def training_step(self, batch: tp.List[torch.Tensor], batch_idx: int) -> torch.Tensor:
-        """Training step."""
-        users, positives = batch
+        """Training step: `batch` holds the number of user-item pairs to sample."""
+        batch_size = int(batch[0])
+        users, positives = self.sample_positives(batch_size)
         loss = self.compute_loss(users, positives, self.sample_negatives(users))
-        self.log("train_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
+        self.log("train_loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=batch_size)
         return loss
 
     def configure_optimizers(self) -> torch.optim.Adam:
@@ -217,6 +240,10 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
     user-item graph ``D^-1/2 A D^-1/2``. Final embeddings are the mean of layers ``0..n_layers``.
     Training uses BPR loss with one negative per positive pair, sampled uniformly among items
     the user did not interact with, and L2 regularization of layer 0 embeddings.
+    As in the official implementation, a positive pair is sampled by choosing a user uniformly
+    with replacement and then one of the user's items uniformly. Users who interacted with
+    the whole catalog are not sampled. An epoch has as many sampled pairs as there are unique
+    user-item pairs of the other users.
     Recommendations use dot product for u2i and cosine similarity for i2i.
 
     The graph is built from unique user-item pairs: repeated interactions, weights,
@@ -239,9 +266,11 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
     regularization : float, default 1e-4
         L2 regularization coefficient for layer 0 embeddings.
     batch_size : int, default 2048
-        Number of positive user-item pairs in a batch.
+        Number of sampled positive user-item pairs in a batch. The last batch of an epoch may be smaller.
     epochs : int, default 20
-        Number of passes over all unique user-item pairs.
+        Number of epochs. Every epoch has as many sampled pairs as there are unique user-item pairs
+        in the training data (excluding users with the whole catalog), so it takes
+        ``ceil(n_pairs / batch_size)`` optimization steps.
         Used only if `get_trainer_func` is not set.
     deterministic : bool, default ``False``
         `deterministic` flag passed to lightning trainer. Used only if `get_trainer_func` is not set.
@@ -382,20 +411,16 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         ui_csr = dataset.get_user_item_matrix(include_weights=False).copy()
         ui_csr.sum_duplicates()
         ui_csr.data.fill(1)
-        n_items = ui_csr.shape[1]
-
         # Users who interacted with the whole catalog have no valid negatives
-        trainable_users = np.diff(ui_csr.indptr) < n_items
-        ui_coo = ui_csr.tocoo()
-        pairs_mask = trainable_users[ui_coo.row]
-        if not pairs_mask.any():
+        degrees = np.diff(ui_csr.indptr)
+        n_pairs = int(degrees[degrees < ui_csr.shape[1]].sum())
+        if n_pairs == 0:
             raise ValueError("No user-item pairs for training: every user interacted with all items")
-        train_data = TensorDataset(
-            torch.from_numpy(ui_coo.row[pairs_mask].astype(np.int64)),
-            torch.from_numpy(ui_coo.col[pairs_mask].astype(np.int64)),
-        )
-        sampler = BatchSampler(RandomSampler(train_data), self.batch_size, drop_last=False)
-        dataloader = DataLoader(train_data, batch_size=None, sampler=sampler)
+        # Pairs are sampled inside `training_step`, the loader only yields batch sizes
+        n_batches = -(-n_pairs // self.batch_size)
+        batch_sizes = torch.full((n_batches,), self.batch_size, dtype=torch.int64)
+        batch_sizes[-1] = n_pairs - (n_batches - 1) * self.batch_size
+        dataloader = DataLoader(TensorDataset(batch_sizes), batch_size=None)
 
         lightning_model = LightGCNLightningModule(ui_csr, self.n_factors, self.n_layers, self.lr, self.regularization)
         trainer.fit(lightning_model, dataloader)
