@@ -129,7 +129,10 @@ def get_from_series_by_index(
         if return_missing:
             missing = r[r.isna()].index.values
         r.dropna(inplace=True)
-    selected = r.astype(series.dtype).values
+        if r.dtype != series.dtype:
+            # Missing labels can promote int64 IDs to float64 and round them.
+            r = series.reindex(r.index)
+    selected = r.values
 
     if return_missing:
         return selected, missing

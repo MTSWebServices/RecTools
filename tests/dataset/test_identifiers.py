@@ -105,6 +105,17 @@ class TestIdMap:
         expected = np.array(["b", "a", "a"])
         np.testing.assert_equal(actual, expected)
 
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+    def test_convert_to_external_large_ids(self, dtype: tp.Type) -> None:
+        external_ids = np.array([2**53, 2**53 + 1], dtype=dtype)
+        id_map = IdMap(external_ids)
+
+        values, missing = id_map.convert_to_external([1, 9, 0, 1], strict=False, return_missing=True)
+
+        np.testing.assert_array_equal(values, external_ids[[1, 0, 1]])
+        assert values.dtype == external_ids.dtype
+        np.testing.assert_array_equal(missing, [9])
+
     def test_convert_to_external_with_return_missing(self) -> None:
         # pylint: disable=unpacking-non-sequence
         values, missing = self.id_map.convert_to_external([0, 2, 4, 2], strict=False, return_missing=True)
