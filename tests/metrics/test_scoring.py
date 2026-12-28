@@ -94,6 +94,16 @@ class TestCalcMetrics:  # pylint: disable=attribute-defined-outside-init
             ),
         }
 
+    def test_intersection_with_single_reference(self) -> None:
+        metrics = {"overlap": Intersection(k=2, ref_k=1)}
+        actual = calc_metrics(metrics, self.reco, ref_reco=self.reco)
+        expected = calc_metrics(metrics, self.reco, ref_reco={"same": self.reco.copy()})
+        assert actual == {"overlap": expected["overlap_same"]}
+
+    def test_intersection_rejects_empty_reference_mapping(self) -> None:
+        with pytest.raises(ValueError, match="ref_reco"):
+            calc_metrics({"overlap": Intersection(k=2)}, self.reco, ref_reco={})
+
     def test_success(self) -> None:
         metrics = {
             "prec@1": Precision(k=1),

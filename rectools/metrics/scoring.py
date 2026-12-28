@@ -194,7 +194,7 @@ def calc_metrics(  # noqa  # pylint: disable=too-many-branches,too-many-locals,t
     # Intersection
     intersection_metrics = select_by_type(metrics, IntersectionMetric)
     if intersection_metrics:
-        if not ref_reco:
+        if ref_reco is None or (isinstance(ref_reco, dict) and not ref_reco):
             raise ValueError("For calculating intersection metrics it's necessary to set 'ref_reco'")
         intersection_values = calc_intersection_metrics(
             intersection_metrics,
