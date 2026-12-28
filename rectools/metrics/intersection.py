@@ -90,17 +90,14 @@ class Intersection(MetricAtK):
         if ref_reco.shape[0] == 0:
             return pd.Series(index=pd.Series(name=Columns.User, dtype=int), dtype=np.float64)
 
-        # Optimisation for cross_validate
-        if ref_reco is reco:
-            return pd.Series(
-                data=1,
-                index=pd.Series(data=reco[Columns.User].unique(), name=Columns.User, dtype=int),
-                dtype=np.float64,
-            )
-
         filtered_reco = reco[reco[Columns.Rank] <= self.k]
-
         ref_k = self.ref_k if self.ref_k is not None else self.k
+
+        # cross_validate reuses the same list. Skip Recall when every top-k item is guaranteed to match.
+        if ref_reco is reco and ref_k >= self.k:
+            counts = filtered_reco.groupby(Columns.User).size()
+            return pd.Series(1.0, index=counts.index).where(counts > 0)
+
         recall = Recall(k=ref_k)
 
         return recall.calc_per_user(ref_reco, filtered_reco[Columns.UserItem])
