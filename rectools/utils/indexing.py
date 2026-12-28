@@ -121,14 +121,18 @@ def get_from_series_by_index(
     if strict and return_missing:
         raise ValueError("You can't use `strict` and `return_missing` together")
 
-    r = series.reindex(ids)
+    # Detect missing ids by index membership, not by NaN values after
+    # reindexing: a legitimately stored NaN/None value (e.g. a None external
+    # id) is not a missing index and must round-trip (see issue #269).
+    ids_index = pd.Index(ids)
+    missing_mask = ~ids_index.isin(series.index)
     if strict:
-        if r.isna().any():
+        if missing_mask.any():
             raise KeyError("Some indices do not exist")
+        r = series.reindex(ids_index)
     else:
-        if return_missing:
-            missing = r[r.isna()].index.values
-        r.dropna(inplace=True)
+        missing = ids_index[missing_mask].values
+        r = series.reindex(ids_index[~missing_mask])
     selected = r.astype(series.dtype).values
 
     if return_missing:
