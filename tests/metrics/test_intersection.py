@@ -61,6 +61,21 @@ class TestIntersection:
         metric = intersection_metric.calc(reco, ref_reco)
         assert np.allclose(metric, expected_metric_per_user.mean())
 
+    @pytest.mark.parametrize("dtype", ["object", "category"])
+    def test_same_reco_preserves_user_ids_in_top_k(self, dtype: str) -> None:
+        reco = pd.DataFrame(
+            {
+                Columns.User: pd.Series(["bob", "alice", "carol"], dtype=dtype),
+                Columns.Item: [1, 2, 3],
+                Columns.Rank: [1, 1, 3],
+            }
+        )
+
+        metric = Intersection(k=2)
+        actual = metric.calc_per_user(reco, reco)
+        expected = metric.calc_per_user(reco, reco.copy())
+        pd.testing.assert_series_equal(actual, expected)
+
     def test_when_no_ref_reco(self) -> None:
         reco = pd.DataFrame(
             {
@@ -110,6 +125,14 @@ class TestCalcIntersectionMetrics:
             ref_reco=ref_reco,
         )
         assert actual == {"int": 0.75}
+
+    def test_same_reco_with_smaller_ref_k(self, reco: pd.DataFrame) -> None:
+        actual = calc_intersection_metrics(
+            metrics={"int": Intersection(k=2, ref_k=1)},
+            reco=reco,
+            ref_reco={"same": reco, "copy": reco.copy()},
+        )
+        assert actual == {"int_same": 0.75, "int_copy": 0.75}
 
     def test_multiple_ref_reco(self, reco: pd.DataFrame, ref_reco: pd.DataFrame) -> None:
         actual = calc_intersection_metrics(
