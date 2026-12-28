@@ -89,7 +89,6 @@ class TestGetFromSeriesByIndex:
         np.testing.assert_equal(actual, expected)
 
 
-
 class TestGetFromSeriesByIndexWithNanValues:
     """Stored NaN/None values are not missing indices (issue #269)."""
 
