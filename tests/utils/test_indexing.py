@@ -87,3 +87,29 @@ class TestGetFromSeriesByIndex:
         actual = get_from_series_by_index(s, ids)
         expected = np.array([], dtype=value_type)
         np.testing.assert_equal(actual, expected)
+
+
+
+class TestGetFromSeriesByIndexWithNanValues:
+    """Stored NaN/None values are not missing indices (issue #269)."""
+
+    def test_strict_returns_none_value(self) -> None:
+        s = pd.Series([1, None, 3], index=[0, 1, 2], dtype=object)
+        actual = get_from_series_by_index(s, [0, 1, 2])
+        np.testing.assert_equal(actual, np.array([1, None, 3], dtype=object))
+
+    def test_strict_returns_nan_value(self) -> None:
+        s = pd.Series([1.0, np.nan, 3.0], index=[0, 1, 2])
+        actual = get_from_series_by_index(s, [1, 0])
+        np.testing.assert_equal(actual, np.array([np.nan, 1.0]))
+
+    def test_strict_still_raises_for_missing_id(self) -> None:
+        s = pd.Series([1, None], index=[0, 1], dtype=object)
+        with pytest.raises(KeyError):
+            get_from_series_by_index(s, [0, 5])
+
+    def test_non_strict_keeps_none_and_drops_missing(self) -> None:
+        s = pd.Series([1, None, 3], index=[0, 1, 2], dtype=object)
+        actual, missing = get_from_series_by_index(s, [0, 1, 9, 2], strict=False, return_missing=True)
+        np.testing.assert_equal(actual, np.array([1, None, 3], dtype=object))
+        np.testing.assert_equal(missing, np.array([9]))
