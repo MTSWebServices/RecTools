@@ -4,6 +4,9 @@
 - **rectools:** 0.19.0, **torch:** 2.10.0+cu128
 - **Device:** NVIDIA GeForce RTX 4080 SUPER
 - **Seed:** 42
+- **Code:** commit `7041b65`. Later the sampling of negatives was changed to a direct one with the same distribution
+  and the ablation was switched to `fit_partial`. Random numbers are used in a different order there,
+  so a new run gives slightly different LightGCN metrics.
 
 Dataset: MTS KION (`data_original.zip`, commit `f69775be`), implicit feedback (`weight = 1`).
 Split: `TimeRangeSplitter("7D", n_splits=1)`, test is `[test_start, test_end)`,
@@ -37,6 +40,22 @@ Every user from filtered test is a target user, users without recommendations ge
 | lightgcn_1 | 0.08518 | 0.1781 | 0.04553 | 4.599 | 4.609e-05 | 0.0988 | 85.7 | 0.5961 | 110076 | 110076 |
 | lightgcn_2 | 0.0898 | 0.1838 | 0.04702 | 4.275 | 2.126e-05 | 0.04064 | 17.71 | 0.586 | 110076 | 110076 |
 | lightgcn_3 | 0.08831 | 0.1781 | 0.04571 | 4.111 | 1.604e-05 | 0.02369 | 21.24 | 0.5886 | 110076 | 110076 |
+
+## LightGCN with default parameters (smoke run)
+
+`lightgcn_default` was added after the full run and has not been trained on full KION: it needs 49340 training steps
+there (2467 per epoch) against 465 for `lightgcn_2`. The table is a smoke run on 20000 sampled users, CPU:
+`python benchmark/kion_benchmark.py --device cpu --max-users 20000 --models popular lightgcn_default lightgcn_2`.
+It must not be compared with the full KION results above. `lightgcn_2` is trained for 20 epochs here,
+because the best epoch is selected only with `--tune`.
+
+| model | MAP@10 | Recall@10 | NDCG@10 | CatalogCoverage@10 | fit_time_s |
+|---|---|---|---|---|---|
+| popular | 0.08752 | 0.1768 | 0.04554 | 0.004616 | 0.002648 |
+| lightgcn_default | 0.08831 | 0.1754 | 0.04537 | 0.02786 | 35.32 |
+| lightgcn_2 | 0.09223 | 0.185 | 0.04736 | 0.04139 | 2.253 |
+
+Default params: `{'n_factors': 64, 'lr': 0.001, 'regularization': 0.0001, 'epochs': 20, 'batch_size': 2048, 'n_layers': 3}`.
 
 ## Hyperparameters
 

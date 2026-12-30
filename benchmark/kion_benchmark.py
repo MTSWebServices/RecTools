@@ -17,6 +17,7 @@
 Split: the last 7 full days go to test, everything before goes to train.
 Test is filtered from cold users, cold items and pairs already seen in train.
 Users without recommendations stay in test with zero metrics.
+`lightgcn_default` is LightGCN with the default parameters of the model.
 With `--tune` LightGCN ablation runs on the previous week inside train: the base config and one-parameter
 changes, each evaluated after every epoch. The best epoch per `n_layers` is used on the test week,
 final test is never used for tuning.
@@ -35,14 +36,13 @@ Data is downloaded automatically if not present.
 
 import argparse
 import contextlib
-import functools
 import gc
 import io
 import os
 import time
 import typing as tp
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -51,8 +51,7 @@ import pandas as pd
 import requests  # type: ignore[import-untyped]
 import torch
 from implicit.als import AlternatingLeastSquares
-from pytorch_lightning import Callback, LightningModule, Trainer, seed_everything
-from pytorch_lightning.accelerators import CPUAccelerator
+from pytorch_lightning import Trainer, seed_everything
 from threadpoolctl import threadpool_limits
 
 import rectools
@@ -62,7 +61,7 @@ from rectools.metrics import MAP, NDCG, CatalogCoverage, MeanInvUserFreq, Recall
 from rectools.model_selection import TimeRangeSplitter
 from rectools.models import EASEModel, ImplicitALSWrapperModel, LightGCNModel, PopularModel, SASRecModel
 from rectools.models.base import ModelBase
-from rectools.models.nn.item_net import IdEmbeddingsItemNet, ItemNetBase
+from rectools.models.nn.item_net import IdEmbeddingsItemNet
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BENCHMARK_DIR / "data" / "kion"
@@ -70,7 +69,7 @@ DEFAULT_REPORT_PATH = BENCHMARK_DIR / "kion_report.md"
 FULL_RUN_COMMAND = "python benchmark/kion_benchmark.py --tune"
 
 KION_URL = "https://github.com/irsafilo/KION_DATASET/raw/f69775be31fa5779907cf0a92ddedb70037fb5ae/data_original.zip"
-KION_FILES = ("interactions.csv", "items.csv")
+KION_FILES = ("interactions.csv", "items.csv")  # items are used in the tutorial with the same data directory
 
 SEED = 42
 K = 10
@@ -105,138 +104,86 @@ LIGHTGCN_ABLATION: tp.Dict[str, tp.Sequence[tp.Any]] = {
 }
 
 
-# ####  --------------  Contract for model registry, hooks and report  --------------  #### #
+MODELS = (
+    "popular",
+    "ease",
+    "als",
+    "sasrec_ids",
+    "lightgcn_default",
+    "lightgcn_0",
+    "lightgcn_1",
+    "lightgcn_2",
+    "lightgcn_3",
+)
+
+Params = tp.Dict[str, tp.Any]
 
 
-@dataclass
-class BenchmarkContext:
-    """Everything a model factory needs to build a model and its dataset."""
-
-    train: pd.DataFrame
-    items: pd.DataFrame
-    data_dir: Path
-    device: str
-    seed: int
-    extras: tp.Dict[str, tp.Any] = field(default_factory=dict)
+# ####  --------------  Models  --------------  #### #
 
 
-@dataclass
-class ModelRun:
-    """Model with its own dataset, params for the report and extra `recommend` kwargs."""
+def make_trainer_kwargs(accelerator: str, epochs: int, deterministic: bool = False) -> Params:
+    """Arguments of lightning trainer without logging and checkpoints."""
+    return {
+        "max_epochs": epochs,
+        "min_epochs": epochs,
+        "deterministic": deterministic,
+        "accelerator": accelerator,
+        "devices": 1,
+        "enable_checkpointing": False,
+        "enable_progress_bar": False,
+        "enable_model_summary": False,
+        "logger": False,
+    }
 
+
+def make_lightgcn(params: Params, device: str) -> LightGCNModel:
+    return LightGCNModel(
+        **params,
+        get_trainer_func=Trainer,  # a function from this script can't be imported in another process
+        get_trainer_func_kwargs=make_trainer_kwargs(device, params["epochs"]),
+        recommend_use_gpu_ranking=device == "gpu",
+    )
+
+
+def get_lightgcn_params(name: str, epochs_by_layers: tp.Dict[int, int]) -> Params:
+    """Get params for model name `lightgcn_default` or `lightgcn_{n_layers}`."""
+    if name == "lightgcn_default":
+        defaults = LightGCNModel().get_params()
+        return {param: defaults[param] for param in (*LIGHTGCN_PARAMS, "n_layers")}
+    n_layers = int(name.split("_")[1])
+    epochs = epochs_by_layers.get(n_layers, LIGHTGCN_PARAMS["epochs"])
+    return {**LIGHTGCN_PARAMS, "n_layers": n_layers, "epochs": epochs}
+
+
+def make_model(
+    name: str, device: str, seed: int, lightgcn_epochs: tp.Optional[tp.Dict[int, int]] = None
+) -> tp.Tuple[ModelBase, Params]:
+    """Create one of `MODELS`, return it with params for the report."""
+    on_gpu = device == "gpu"
     model: ModelBase
-    dataset: Dataset
-    params: tp.Dict[str, tp.Any]
-    recommend_kwargs: tp.Dict[str, tp.Any] = field(default_factory=dict)
-
-
-ModelFactory = tp.Callable[[BenchmarkContext], ModelRun]
-PrepareHook = tp.Callable[[BenchmarkContext, argparse.Namespace], None]
-ReportSection = tp.Callable[[BenchmarkContext], str]
-
-
-def make_trainer(
-    device: str, epochs: int, deterministic: bool = False, callbacks: tp.Optional[tp.List[Callback]] = None
-) -> Trainer:
-    """Lightning trainer for torch models without logging and checkpoints."""
-    return Trainer(
-        callbacks=callbacks,
-        max_epochs=epochs,
-        min_epochs=epochs,
-        deterministic=deterministic,
-        accelerator=device,
-        devices=1,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        logger=False,
-    )
-
-
-def make_popular(ctx: BenchmarkContext) -> ModelRun:
-    return ModelRun(PopularModel(), Dataset.construct(ctx.train), {})
-
-
-def make_ease(ctx: BenchmarkContext) -> ModelRun:
-    # GPU ranking converts the sparse users x items matrix to dense: more than 16 GB of RAM for full KION test users
-    model = EASEModel(regularization=500, recommend_use_gpu_ranking=False)
-    return ModelRun(model, Dataset.construct(ctx.train), {"regularization": 500})
-
-
-def make_als(ctx: BenchmarkContext) -> ModelRun:
-    params = {"factors": 64, "iterations": 10, "random_state": ctx.seed}
-    model = ImplicitALSWrapperModel(AlternatingLeastSquares(**params, use_gpu=ctx.device == "gpu"))
-    return ModelRun(model, Dataset.construct(ctx.train), params)
-
-
-def sasrec_cpu_trainer() -> Trainer:
-    return make_trainer("cpu", SASREC_PARAMS["epochs"], deterministic=True)
-
-
-def make_sasrec_model(
-    ctx: BenchmarkContext, item_net_block_types: tp.Sequence[tp.Type[ItemNetBase]] = (IdEmbeddingsItemNet,)
-) -> SASRecModel:
-    """Create SASRec with `SASREC_PARAMS` on the benchmark device."""
-    # SASRec serializes `get_trainer_func` during fit, so only functions with `__qualname__` are allowed here
-    on_gpu = ctx.device == "gpu"
-    return SASRecModel(
-        **{**SASREC_PARAMS, "item_net_block_types": tuple(item_net_block_types)},
-        recommend_torch_device="cuda" if on_gpu else ctx.device,
-        get_trainer_func=None if on_gpu else sasrec_cpu_trainer,  # default trainer uses GPU
-    )
-
-
-def make_sasrec_ids(ctx: BenchmarkContext) -> ModelRun:
-    params = {**SASREC_PARAMS, "item_net_block_types": "IdEmbeddingsItemNet"}
-    return ModelRun(make_sasrec_model(ctx), Dataset.construct(ctx.train), params, {"on_unsupported_targets": "warn"})
-
-
-def make_lightgcn(n_layers: int, ctx: BenchmarkContext) -> ModelRun:
-    epochs = ctx.extras.get("lightgcn_epochs", {}).get(n_layers, LIGHTGCN_PARAMS["epochs"])
-    params = {**LIGHTGCN_PARAMS, "n_layers": n_layers, "epochs": epochs}
-    on_gpu = ctx.device == "gpu"
-
-    def cpu_trainer() -> Trainer:
-        return make_trainer("cpu", params["epochs"])
-
-    # Default trainer uses GPU and `params["epochs"]`, so the config round-trips.
-    # shortcut: on CPU the tuned `epochs` need a closure, its config path is not importable;
-    # add an accelerator parameter to LightGCN if CPU configs have to be reloaded.
-    model = LightGCNModel(**params, get_trainer_func=None if on_gpu else cpu_trainer, recommend_use_gpu_ranking=on_gpu)
-    return ModelRun(model, Dataset.construct(ctx.train), params)
-
-
-MODEL_FACTORIES: tp.Dict[str, ModelFactory] = {
-    "popular": make_popular,
-    "ease": make_ease,
-    "als": make_als,
-    "sasrec_ids": make_sasrec_ids,
-    **{f"lightgcn_{n_layers}": functools.partial(make_lightgcn, n_layers) for n_layers in range(4)},
-}
-
-# Called for every context (validation and final) after split and before training
-PREPARE_HOOKS: tp.List[PrepareHook] = []
-
-# Extra markdown sections appended to the report
-REPORT_SECTIONS: tp.List[ReportSection] = []
-
-
-def add_cli_args(parser: argparse.ArgumentParser) -> None:
-    """Add benchmark CLI arguments. Extensions add their own flags here."""
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="KION data directory")
-    parser.add_argument(
-        "--models", nargs="+", choices=list(MODEL_FACTORIES), default=list(MODEL_FACTORIES), help="Models to run"
-    )
-    parser.add_argument(
-        "--device", choices=("gpu", "cpu"), default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu"
-    )
-    parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
-    parser.add_argument("--tune", action="store_true", help="Tune LightGCN on the validation week before the test")
-    parser.add_argument("--seed", type=int, default=SEED, help="Random seed for models and user sampling")
-    parser.add_argument(
-        "--max-users", type=int, default=None, help="Keep only N random users before the split (smoke run)"
-    )
-    parser.add_argument("--self-check", action="store_true", help="Run split and metrics self-checks and exit")
+    params: Params = {}
+    if name == "popular":
+        model = PopularModel()
+    elif name == "ease":
+        params = {"regularization": 500}
+        # GPU ranking converts the sparse users x items matrix to dense: more than 16 GB of RAM for full KION test users
+        model = EASEModel(**params, recommend_use_gpu_ranking=False)
+    elif name == "als":
+        params = {"factors": 64, "iterations": 10, "random_state": seed}
+        model = ImplicitALSWrapperModel(AlternatingLeastSquares(**params, use_gpu=on_gpu))
+    elif name == "sasrec_ids":
+        params = {**SASREC_PARAMS, "item_net_block_types": "IdEmbeddingsItemNet"}
+        model = SASRecModel(
+            **SASREC_PARAMS,
+            recommend_torch_device="cuda" if on_gpu else device,
+            get_trainer_func=Trainer,  # a function from this script can't be imported in another process
+            get_trainer_func_kwargs=make_trainer_kwargs(device, SASREC_PARAMS["epochs"], deterministic=True),
+        )
+    else:
+        params = get_lightgcn_params(name, lightgcn_epochs or {})
+        model = make_lightgcn(params, device)
+    return model, params
 
 
 # ####  --------------  Data and split  --------------  #### #
@@ -259,14 +206,13 @@ def download_kion(data_dir: Path) -> None:
     print(f"Extracted to {data_dir}")
 
 
-def load_kion(data_dir: Path) -> tp.Tuple[pd.DataFrame, pd.DataFrame]:
+def load_kion(data_dir: Path) -> pd.DataFrame:
     download_kion(data_dir)
     interactions = pd.read_csv(data_dir / "interactions.csv", parse_dates=["last_watch_dt"]).rename(
         columns={"last_watch_dt": Columns.Datetime}
     )
     interactions[Columns.Weight] = 1
-    items = pd.read_csv(data_dir / "items.csv")
-    return interactions[Columns.Interactions], items
+    return interactions[Columns.Interactions]
 
 
 def sample_users(interactions: pd.DataFrame, max_users: tp.Optional[int], seed: int) -> pd.DataFrame:
@@ -335,102 +281,60 @@ def calc_benchmark_metrics(
     }
 
 
-def make_context(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Namespace) -> BenchmarkContext:
-    ctx = BenchmarkContext(train=train, items=items, data_dir=args.data_dir, device=args.device, seed=args.seed)
-    for hook in PREPARE_HOOKS:
-        hook(ctx, args)
-    return ctx
-
-
-def evaluate_model(name: str, factory: ModelFactory, ctx: BenchmarkContext, test: pd.DataFrame) -> tp.Dict[str, tp.Any]:
-    """Fit the model on context train, recommend to test users and calculate metrics."""
-    seed_everything(ctx.seed, workers=True)
-    run = factory(ctx)
-    print(f"[{name}] fit, params: {run.params}")
+def evaluate_model(
+    name: str, model: ModelBase, train: pd.DataFrame, test: pd.DataFrame, seed: int
+) -> tp.Dict[str, tp.Any]:
+    """Fit the model on train, recommend to test users and calculate metrics."""
+    dataset = Dataset.construct(train)
+    seed_everything(seed, workers=True)
+    print(f"[{name}] fit")
     start = time.perf_counter()
     # Multithreaded BLAS slows down implicit CPU ALS; env variables are too late after numpy import
-    is_als = isinstance(run.model, ImplicitALSWrapperModel)
+    is_als = isinstance(model, ImplicitALSWrapperModel)
     with threadpool_limits(limits=1, user_api="blas") if is_als else contextlib.nullcontext():
-        run.model.fit(run.dataset)
+        model.fit(dataset)
     fit_time = time.perf_counter() - start
 
     test_users = test[Columns.User].unique()
     start = time.perf_counter()
-    reco = run.model.recommend(test_users, run.dataset, k=K, filter_viewed=True, **run.recommend_kwargs)
+    # SASRec can't recommend to users with too short history, they get zero metrics
+    reco = model.recommend(test_users, dataset, k=K, filter_viewed=True, on_unsupported_targets="warn")
     reco_time = time.perf_counter() - start
 
-    metrics = calc_benchmark_metrics(reco, test, ctx.train, ctx.train[Columns.Item].unique())
-    result = {
+    metrics = calc_benchmark_metrics(reco, test, train, train[Columns.Item].unique())
+    print(f"[{name}] {metrics}, fit {fit_time:.1f}s, reco {reco_time:.1f}s")
+    return {
         "model": name,
         **metrics,
         "fit_time_s": fit_time,
         "reco_time_s": reco_time,
         "target_users": len(test_users),
         "users_with_reco": reco[Columns.User].nunique(),
-        "params": run.params,
     }
-    print(f"[{name}] {metrics}, fit {fit_time:.1f}s, reco {reco_time:.1f}s")
-    return result
 
 
-def evaluate_on_validation(
-    name: str, factory: ModelFactory, train: pd.DataFrame, items: pd.DataFrame, args: argparse.Namespace
-) -> tp.Dict[str, tp.Any]:
-    """Evaluate any registry model on the validation week: the same split applied to train."""
-    val_split = split_last_week(train)
-    ctx = make_context(val_split.train, items, args)
-    return evaluate_model(name, factory, ctx, val_split.test)
-
-
-class ValidationCallback(Callback):
-    """Evaluate LightGCN on the validation week after every training epoch."""
-
-    def __init__(self, model: LightGCNModel, dataset: Dataset, test: pd.DataFrame, train: pd.DataFrame) -> None:
-        self.model = model
-        self.dataset = dataset
-        self.test = test
-        self.train = train
-        self.history: tp.List[tp.Dict[str, float]] = []
-
-    def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        with torch.no_grad():
-            user_embeddings, item_embeddings = pl_module()
-        # `fit` sets embeddings only at the end, setting them here lets `recommend` be reused
-        self.model.user_embeddings = user_embeddings.detach().cpu().numpy()
-        self.model.item_embeddings = item_embeddings.detach().cpu().numpy()
-        self.model.is_fitted = True
-        test_users = self.test[Columns.User].unique()
-        reco = self.model.recommend(test_users, self.dataset, k=K, filter_viewed=True)
-        metrics = calc_benchmark_metrics(reco, self.test, self.train, self.train[Columns.Item].unique())
-        self.history.append({"epoch": trainer.current_epoch + 1, **metrics})
-
-
-def tune_lightgcn(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
+def tune_lightgcn(split: Split, device: str, seed: int) -> pd.DataFrame:
     """Ablation of LightGCN on the validation week: base config and one-parameter changes, best epoch by MAP."""
-    val_split = split_last_week(train)
-    ctx = make_context(val_split.train, items, args)
-    variants: tp.List[tp.Dict[str, tp.Any]] = [{}]
+    variants: tp.List[Params] = [{}]
     variants += [{name: value} for name, values in LIGHTGCN_ABLATION.items() for value in values]
     metric_names = [f"MAP@{K}", f"Recall@{K}", f"NDCG@{K}", f"CatalogCoverage@{K}"]
-    dataset = Dataset.construct(ctx.train)
+    dataset = Dataset.construct(split.train)
+    catalog = split.train[Columns.Item].unique()
+    val_users = split.test[Columns.User].unique()
     results = []
     for changes in variants:
         changed = ", ".join(f"{name}={value}" for name, value in changes.items()) or "base"
-        changes = dict(changes)
-        seed_everything(changes.pop("seed", ctx.seed), workers=True)
-        params = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS, **changes, "epochs": LIGHTGCN_TUNE_MAX_EPOCHS}
-        callbacks: tp.List[Callback] = []  # filled after the model is created, the trainer is built in `fit`
-        model = LightGCNModel(
-            **params,
-            recommend_use_gpu_ranking=ctx.device == "gpu",
-            get_trainer_func=functools.partial(make_trainer, ctx.device, LIGHTGCN_TUNE_MAX_EPOCHS, callbacks=callbacks),
-        )
-        callback = ValidationCallback(model, dataset, val_split.test, ctx.train)
-        callbacks.append(callback)
+        params = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS, **changes}
+        seed_everything(params.pop("seed", seed), workers=True)
         print(f"[lightgcn ablation] {changed}, params: {params}")
-        model.fit(dataset)
+        model = make_lightgcn(params, device)
+        epoch_metrics = []
+        for epoch in range(1, LIGHTGCN_TUNE_MAX_EPOCHS + 1):
+            model.fit_partial(dataset, epochs=1)
+            reco = model.recommend(val_users, dataset, k=K, filter_viewed=True)
+            epoch_metrics.append({"epoch": epoch, **calc_benchmark_metrics(reco, split.test, split.train, catalog)})
 
-        history = pd.DataFrame(callback.history)
+        history = pd.DataFrame(epoch_metrics)
         best = history.loc[history[f"MAP@{K}"].idxmax()]
         result = {
             "changed": changed,
@@ -441,7 +345,8 @@ def tune_lightgcn(train: pd.DataFrame, items: pd.DataFrame, args: argparse.Names
         }
         print(f"[lightgcn ablation] {changed}: {result}")
         results.append(result)
-        # Model, callback and trainer reference each other: without this every variant keeps about 1 GB of RAM
+        # Lightning trainer and module reference each other: without this every variant keeps about 1 GB of RAM
+        del model
         gc.collect()
     return pd.DataFrame(results)
 
@@ -460,25 +365,43 @@ def format_table(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-def lightgcn_ablation_section(ctx: BenchmarkContext) -> str:
-    ablation = ctx.extras.get("lightgcn_ablation")
-    if ablation is None:
-        return ""
+@dataclass
+class Ablation:
+    """Results of LightGCN ablation on the validation week."""
+
+    table: pd.DataFrame
+    popular_map: float
+    split_info: tp.Dict[str, tp.Any]
+
+    @property
+    def best_epochs(self) -> tp.Dict[int, int]:
+        """Best epoch by `n_layers` for the base config."""
+        is_layers_row = (self.table["changed"] == "base") | self.table["changed"].str.startswith("n_layers=")
+        rows = self.table[is_layers_row]
+        return dict(zip(rows["n_layers"].tolist(), rows["best_epoch"].tolist()))
+
+
+def run_ablation(train: pd.DataFrame, device: str, seed: int) -> Ablation:
+    """Run LightGCN ablation on the last week of train."""
+    split = split_last_week(train)
+    table = tune_lightgcn(split, device, seed)
+    popular = evaluate_model("popular", PopularModel(), split.train, split.test, seed)
+    return Ablation(table, popular[f"MAP@{K}"], split.info)
+
+
+def make_ablation_section(ablation: Ablation) -> str:
     base = {**LIGHTGCN_PARAMS, "n_layers": LIGHTGCN_TUNE_LAYERS}
     base.pop("epochs")
     return (
-        "## LightGCN ablation (validation week)\n\n"
+        "\n## LightGCN ablation (validation week)\n\n"
         f"Base config `{base}`, every other row changes one parameter. "
         f"Each variant is trained for {LIGHTGCN_TUNE_MAX_EPOCHS} epochs and evaluated after every epoch, "
         f"metrics are shown for the best epoch by MAP@{K}.\n"
-        f"Validation: the same split applied to train, {ctx.extras['validation_info']}.\n\n"
-        f"{format_table(ablation)}\n\n"
-        f"Popular on the same validation week: MAP@{K} = {ctx.extras['validation_popular'][f'MAP@{K}']:.4g}.\n\n"
-        f"Epochs used on the test week: `{ctx.extras['lightgcn_epochs']}`\n"
+        f"Validation: the same split applied to train, {ablation.split_info}.\n\n"
+        f"{format_table(ablation.table)}\n\n"
+        f"Popular on the same validation week: MAP@{K} = {ablation.popular_map:.4g}.\n\n"
+        f"Epochs used on the test week: `{ablation.best_epochs}`\n"
     )
-
-
-REPORT_SECTIONS.append(lightgcn_ablation_section)
 
 
 def device_name(device: str) -> str:
@@ -488,25 +411,29 @@ def device_name(device: str) -> str:
 
 
 def make_report(
-    ctx: BenchmarkContext, split: Split, results: tp.List[tp.Dict[str, tp.Any]], max_users: tp.Optional[int] = None
+    args: argparse.Namespace,
+    split: Split,
+    results: tp.List[tp.Dict[str, tp.Any]],
+    params: tp.Dict[str, Params],
+    ablation: tp.Optional[Ablation],
 ) -> str:
+    max_users = args.max_users
     smoke_note = (
-        f"> **Smoke run on {max_users} sampled users (`--max-users {max_users} --seed {ctx.seed}`), "
+        f"> **Smoke run on {max_users} sampled users (`--max-users {max_users} --seed {args.seed}`), "
         "not a full benchmark result.**\n"
         f"> Full benchmark: `{FULL_RUN_COMMAND}`\n\n"
         if max_users is not None
         else ""
     )
-    metrics = pd.DataFrame(results).drop(columns="params")
+    metrics = pd.DataFrame(results)
     split_table = pd.DataFrame({"": list(split.info), "Value": [str(v) for v in split.info.values()]})
-    params = "\n".join(f"| {r['model']} | `{r['params']}` |" for r in results)
-    sections = "\n".join(section(ctx) for section in REPORT_SECTIONS)
+    params_rows = "\n".join(f"| {name} | `{model_params}` |" for name, model_params in params.items())
     return f"""# KION benchmark
 
 {smoke_note}- **Date:** {datetime.now():%Y-%m-%d %H:%M}
 - **rectools:** {rectools.__version__}, **torch:** {torch.__version__}
-- **Device:** {device_name(ctx.device)}
-- **Seed:** {ctx.seed}
+- **Device:** {device_name(args.device)}
+- **Seed:** {args.seed}
 
 Dataset: MTS KION (`data_original.zip`, commit `f69775be`), implicit feedback (`weight = 1`).
 Split: `TimeRangeSplitter("{TEST_SIZE}", n_splits=1)`, test is `[test_start, test_end)`,
@@ -526,9 +453,8 @@ Every user from filtered test is a target user, users without recommendations ge
 
 | Model | Params |
 |---|---|
-{params}
-
-{sections}"""
+{params_rows}
+{make_ablation_section(ablation) if ablation is not None else ""}"""
 
 
 # ####  --------------  Self-check  --------------  #### #
@@ -563,50 +489,59 @@ def self_check() -> None:
     assert sampled.equals(sample_users(events.iloc[::-1], 2, seed=0).iloc[::-1])  # row order does not matter
     assert sample_users(events, None, seed=0) is events
 
-    ctx = BenchmarkContext(train=events, items=pd.DataFrame(), data_dir=Path(), device="cpu", seed=0)
     # ALS ranking flag is True only for GPU implicit model
-    assert not tp.cast(ImplicitALSWrapperModel, make_als(ctx).model).recommend_use_gpu_ranking
-    assert not tp.cast(EASEModel, make_ease(ctx).model).recommend_use_gpu_ranking
-    lightgcn = tp.cast(LightGCNModel, make_lightgcn(1, ctx).model)
-    assert not lightgcn.recommend_use_gpu_ranking
-    assert lightgcn.get_trainer_func is not None
-    assert isinstance(lightgcn.get_trainer_func().accelerator, CPUAccelerator)
-    lightgcn.get_config(simple_types=True)
-    gpu_lightgcn = make_lightgcn(1, BenchmarkContext(**{**vars(ctx), "device": "gpu"})).model
-    gpu_config = gpu_lightgcn.get_config(simple_types=True)
-    assert LightGCNModel.from_config(gpu_config).get_config(simple_types=True) == gpu_config
+    assert not tp.cast(ImplicitALSWrapperModel, make_model("als", "cpu", seed=0)[0]).recommend_use_gpu_ranking
+    for device in ("cpu", "gpu"):
+        lightgcn, params = make_model("lightgcn_2", device, seed=0, lightgcn_epochs={2: 3})
+        assert params["epochs"] == 3
+        config = lightgcn.get_config(simple_types=True)
+        assert config["get_trainer_func"] == "pytorch_lightning.trainer.trainer.Trainer"
+        assert config["get_trainer_func_kwargs"] == make_trainer_kwargs(device, epochs=3)
+        assert LightGCNModel.from_config(config).get_config(simple_types=True) == config
+        assert LightGCNModel.loads(lightgcn.dumps()).get_config(simple_types=True) == config
     print("Self-check passed")
 
 
-def main() -> None:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_cli_args(parser)
-    args = parser.parse_args()
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="KION data directory")
+    parser.add_argument("--models", nargs="+", choices=MODELS, default=MODELS, help="Models to run")
+    parser.add_argument(
+        "--device", choices=("gpu", "cpu"), default="gpu" if torch.cuda.is_available() else "cpu", help="gpu or cpu"
+    )
+    parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
+    parser.add_argument("--tune", action="store_true", help="Tune LightGCN on the validation week before the test")
+    parser.add_argument("--seed", type=int, default=SEED, help="Random seed for models and user sampling")
+    parser.add_argument(
+        "--max-users", type=int, default=None, help="Keep only N random users before the split (smoke run)"
+    )
+    parser.add_argument("--self-check", action="store_true", help="Run self-checks and exit")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
     if args.self_check:
         self_check()
         return
 
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # for deterministic SASRec on GPU
-    interactions, items = load_kion(args.data_dir)
+    interactions = load_kion(args.data_dir)
     interactions = sample_users(interactions, args.max_users, args.seed)
     split = split_last_week(interactions)
     print(f"Split: {split.info}")
 
-    extras: tp.Dict[str, tp.Any] = {}
+    ablation = None
     if args.tune:
-        ablation = tune_lightgcn(split.train, items, args)
-        layers_rows = ablation[(ablation["changed"] == "base") | ablation["changed"].str.startswith("n_layers=")]
-        extras["lightgcn_ablation"] = ablation
-        extras["lightgcn_epochs"] = {int(row.n_layers): int(row.best_epoch) for row in layers_rows.itertuples()}
-        extras["validation_info"] = split_last_week(split.train).info
-        extras["validation_popular"] = evaluate_on_validation("popular", make_popular, split.train, items, args)
-        print(f"LightGCN ablation:\n{ablation[['changed', 'best_epoch', f'MAP@{K}', f'MAP@{K}_last']]}")
+        ablation = run_ablation(split.train, args.device, args.seed)
+        print(f"LightGCN ablation:\n{ablation.table[['changed', 'best_epoch', f'MAP@{K}', f'MAP@{K}_last']]}")
 
-    ctx = make_context(split.train, items, args)
-    ctx.extras.update(extras)
-    results = [evaluate_model(name, MODEL_FACTORIES[name], ctx, split.test) for name in args.models]
+    results, params = [], {}
+    for name in args.models:
+        model, params[name] = make_model(name, args.device, args.seed, ablation.best_epochs if ablation else None)
+        results.append(evaluate_model(name, model, split.train, split.test, args.seed))
 
-    args.output.write_text(make_report(ctx, split, results, args.max_users))
+    args.output.write_text(make_report(args, split, results, params, ablation))
     print(f"Report written to {args.output}")
 
 
