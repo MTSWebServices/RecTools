@@ -32,6 +32,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from rectools.dataset import Dataset
+from rectools.exceptions import NotFittedError
 
 from ..base import ModelConfig
 from ..rank import Distance
@@ -96,6 +97,12 @@ class _SymmetricSparseMM(torch.autograd.Function):  # pylint: disable=abstract-m
         return None, ctx.matrix @ grad
 
 
+def _randint_below(high: torch.Tensor) -> torch.Tensor:
+    """Sample a uniform integer from ``[0, high)`` for every element of `high`."""
+    # Integer modulo keeps values strictly below `high`, its bias is at most high / 2^62
+    return torch.randint(0, 2**62, high.shape, device=high.device) % high
+
+
 class LightGCNLightningModule(LightningModule):
     """
     Lightning module for LightGCN training with BPR loss.
@@ -103,7 +110,7 @@ class LightGCNLightningModule(LightningModule):
     Parameters
     ----------
     ui_csr : csr_matrix
-        Binary user-item matrix of training interactions.
+        Binary user-item matrix of training interactions with sorted indices and without duplicates.
     n_factors : int
         Embedding dimension.
     n_layers : int
@@ -131,15 +138,19 @@ class LightGCNLightningModule(LightningModule):
         self.embeddings = nn.Embedding(self.n_users + self.n_items, n_factors)
         nn.init.normal_(self.embeddings.weight, std=0.1)
 
+        self.optimizer: tp.Optional[torch.optim.Adam] = None
+
         self.adjacency: torch.Tensor
-        self.positive_keys: torch.Tensor
         if n_layers > 0:
             adjacency = to_torch_sparse(build_normalized_adjacency(ui_csr))
             self.register_buffer("adjacency", adjacency, persistent=False)
 
-        ui_coo = ui_csr.tocoo()
-        keys = np.unique(ui_coo.row.astype(np.int64) * self.n_items + ui_coo.col)
-        self.register_buffer("positive_keys", torch.from_numpy(keys), persistent=False)
+        # Number of user's negatives that go before each of the user's positives, shifted by user to be sorted globally
+        user_ids = np.repeat(np.arange(self.n_users, dtype=np.int64), np.diff(ui_csr.indptr))
+        ranks_in_user = np.arange(ui_csr.nnz, dtype=np.int64) - ui_csr.indptr[user_ids]
+        n_negatives_before = user_ids * self.n_items + ui_csr.indices - ranks_in_user
+        self.n_negatives_before: torch.Tensor
+        self.register_buffer("n_negatives_before", torch.from_numpy(n_negatives_before), persistent=False)
 
         # Users with no interactions or with the whole catalog (no valid negatives) are not sampled
         degrees = np.diff(ui_csr.indptr)
@@ -171,23 +182,22 @@ class LightGCNLightningModule(LightningModule):
         device = self.trainable_users.device
         users = self.trainable_users[torch.randint(0, self.trainable_users.numel(), (n,), device=device)]
         starts = self.indptr[users]
-        # Integer modulo keeps offsets strictly below degree, its bias is at most degree / 2^62
-        offsets = torch.randint(0, 2**62, (n,), device=device) % (self.indptr[users + 1] - starts)
-        return users, self.indices[starts + offsets]
+        return users, self.indices[starts + _randint_below(self.indptr[users + 1] - starts)]
 
     def sample_negatives(self, users: torch.Tensor) -> torch.Tensor:
-        """Sample one item per user uniformly among items the user did not interact with."""
-        negatives = torch.randint(0, self.n_items, users.shape, device=users.device)
-        to_resample = self._is_positive(users, negatives)
-        while to_resample.any():
-            negatives[to_resample] = torch.randint(0, self.n_items, (int(to_resample.sum()),), device=users.device)
-            to_resample[to_resample.clone()] = self._is_positive(users[to_resample], negatives[to_resample])
-        return negatives
+        """
+        Sample one item per user uniformly among items the user did not interact with.
 
-    def _is_positive(self, users: torch.Tensor, items: torch.Tensor) -> torch.Tensor:
-        keys = users * self.n_items + items
-        positions = torch.searchsorted(self.positive_keys, keys).clamp(max=self.positive_keys.numel() - 1)
-        return self.positive_keys[positions] == keys
+        The rank of the negative among all negatives of the user is sampled and then converted to the item,
+        so the cost does not depend on the length of the user history.
+        Users must have at least one negative.
+        """
+        users = users.long()  # keys below may not fit into int32
+        starts = self.indptr[users]
+        ranks = _randint_below(self.n_items - (self.indptr[users + 1] - starts))
+        # Item id is the rank plus the number of user's positives before this item
+        ends = torch.searchsorted(self.n_negatives_before, users * self.n_items + ranks, right=True)
+        return ranks + ends - starts
 
     def compute_loss(self, users: torch.Tensor, positives: torch.Tensor, negatives: torch.Tensor) -> torch.Tensor:
         """BPR loss on final embeddings plus L2 regularization on layer 0 embeddings."""
@@ -214,7 +224,10 @@ class LightGCNLightningModule(LightningModule):
 
     def configure_optimizers(self) -> torch.optim.Adam:
         """Choose what optimizers and learning-rate schedulers to use in optimization"""
-        return torch.optim.Adam(self.parameters(), lr=self.lr)
+        # The same optimizer is used in all `fit_partial` calls to keep its state
+        if self.optimizer is None:
+            self.optimizer = torch.optim.Adam(self.parameters(), lr=self.lr)
+        return self.optimizer
 
 
 class LightGCNModelConfig(ModelConfig):
@@ -228,11 +241,12 @@ class LightGCNModelConfig(ModelConfig):
     epochs: int = 20
     deterministic: bool = False
     get_trainer_func: tp.Optional[TrainerCallableSerialized] = None
+    get_trainer_func_kwargs: tp.Optional[tp.Dict[str, tp.Any]] = None
     recommend_n_threads: int = 0
     recommend_use_gpu_ranking: bool = True
 
 
-class LightGCNModel(VectorModel[LightGCNModelConfig]):
+class LightGCNModel(VectorModel[LightGCNModelConfig]):  # pylint: disable=too-many-instance-attributes
     """
     LightGCN model: graph collaborative filtering for implicit feedback.
 
@@ -255,6 +269,23 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
     of shape ``(n_users + n_items, n_factors)`` and its copies for every layer must fit into
     the device memory.
 
+    Default hyperparameters follow the paper and are not tuned for big datasets. For a new dataset:
+
+    - `batch_size`: a training step costs almost the same for any batch size because the whole graph
+      is propagated, and `fit` takes ``epochs * ceil(n_pairs / batch_size)`` steps. Increase `batch_size`
+      for big datasets to have hundreds of steps in an epoch, and increase `lr` together with it.
+      E.g. for 5 million pairs the default `batch_size` gives about 2500 steps in an epoch,
+      ``batch_size=32768`` gives about 150.
+    - `epochs`: call `fit_partial` with ``epochs=1`` in a loop, calculate a metric on validation
+      after every call and take the best epoch.
+    - `regularization`: try values from ``1e-4`` to ``1e-1`` on a logarithmic grid. If the validation metric
+      drops after the first epochs, increase `regularization`. Sparse data needs higher values.
+
+    `fit_partial(dataset, epochs)` continues training from the current state of the model, including
+    the optimizer state. `dataset` must be the same in all calls. The training state is kept in memory
+    after `fit` and `fit_partial`, but it is not saved with the model: a loaded or copied model
+    can recommend, but can be trained only from scratch with `fit`.
+
     Parameters
     ----------
     n_factors : int, default 64
@@ -271,15 +302,19 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         Number of epochs. Every epoch has as many sampled pairs as there are unique user-item pairs
         in the training data (excluding users with the whole catalog), so it takes
         ``ceil(n_pairs / batch_size)`` optimization steps.
-        Used only if `get_trainer_func` is not set.
+        Used only if `get_trainer_func` is not set. In `fit_partial` the number of epochs is passed explicitly.
     deterministic : bool, default ``False``
         `deterministic` flag passed to lightning trainer. Used only if `get_trainer_func` is not set.
         Sparse matrix multiplication may be unavailable in deterministic mode on GPU.
-    get_trainer_func : Callable[[], Trainer], optional, default ``None``
-        Function that returns a custom lightning trainer. It is called in the beginning of every `fit`,
-        so it can also be used to fix random seeds. If ``None``, a trainer is created with
-        `epochs` and `deterministic` parameters, without logging and checkpoints.
-        In config the function is stored as an importable path.
+    get_trainer_func : Callable[..., Trainer], optional, default ``None``
+        Function that returns a custom lightning trainer. It is called in the beginning of every `fit`
+        and of the first `fit_partial`, so it can also be used to fix random seeds.
+        If ``None``, a trainer is created with `epochs` and `deterministic` parameters, without logging
+        and checkpoints. It uses CUDA if it is available and CPU otherwise. MPS is not selected because
+        it does not support sparse matrices.
+        In config the function is stored as an importable path. To load the model or its config in another
+        process use a function from an importable module, not from a script or a notebook, or pass
+        `pytorch_lightning.Trainer` itself with its arguments in `get_trainer_func_kwargs`.
     recommend_n_threads : int, default 0
         Number of threads to use for recommendation ranking on CPU.
         Specifying ``0`` means to default to the number of cores on the machine.
@@ -293,6 +328,8 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         you can manually assign new value to model `recommend_use_gpu_ranking` attribute.
     verbose : int, default 0
         Degree of verbose output. If 0, no output will be provided.
+    get_trainer_func_kwargs : dict(str, any), optional, default ``None``
+        Keyword arguments for `get_trainer_func`, e.g. accelerator and number of epochs.
 
     Examples
     --------
@@ -330,6 +367,7 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         recommend_n_threads: int = 0,
         recommend_use_gpu_ranking: bool = True,
         verbose: int = 0,
+        get_trainer_func_kwargs: tp.Optional[tp.Dict[str, tp.Any]] = None,
     ) -> None:
         super().__init__(verbose=verbose)
         invalid_params = {
@@ -352,11 +390,19 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         self.epochs = epochs
         self.deterministic = deterministic
         self.get_trainer_func = get_trainer_func
+        self.get_trainer_func_kwargs = get_trainer_func_kwargs
         self.recommend_n_threads = recommend_n_threads
         self.recommend_use_gpu_ranking = recommend_use_gpu_ranking
 
         self.user_embeddings: np.ndarray
         self.item_embeddings: np.ndarray
+
+        self._lightning_model: tp.Optional[LightGCNLightningModule] = None
+        self._trainer: tp.Optional[Trainer] = None
+
+    def __getstate__(self) -> tp.Dict[str, tp.Any]:
+        # Only numpy embeddings are saved, so the model is small and can be loaded without GPU
+        return {**self.__dict__, "_lightning_model": None, "_trainer": None}
 
     def _get_config(self) -> LightGCNModelConfig:
         return LightGCNModelConfig(
@@ -369,6 +415,7 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
             epochs=self.epochs,
             deterministic=self.deterministic,
             get_trainer_func=self.get_trainer_func,
+            get_trainer_func_kwargs=self.get_trainer_func_kwargs,
             recommend_n_threads=self.recommend_n_threads,
             recommend_use_gpu_ranking=self.recommend_use_gpu_ranking,
             verbose=self.verbose,
@@ -385,6 +432,7 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
             epochs=config.epochs,
             deterministic=config.deterministic,
             get_trainer_func=config.get_trainer_func,
+            get_trainer_func_kwargs=config.get_trainer_func_kwargs,
             recommend_n_threads=config.recommend_n_threads,
             recommend_use_gpu_ranking=config.recommend_use_gpu_ranking,
             verbose=config.verbose,
@@ -392,7 +440,7 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
 
     def _init_trainer(self) -> Trainer:
         if self.get_trainer_func is not None:
-            return self.get_trainer_func()
+            return self.get_trainer_func(**(self.get_trainer_func_kwargs or {}))
         return Trainer(
             max_epochs=self.epochs,
             min_epochs=self.epochs,
@@ -401,16 +449,18 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
             enable_model_summary=self.verbose > 0,
             logger=self.verbose > 0,
             enable_checkpointing=False,
+            accelerator="gpu" if torch.cuda.is_available() else "cpu",
             devices=1,
         )
 
-    def _fit(self, dataset: Dataset) -> None:  # type: ignore
-        # Trainer goes first: `get_trainer_func` may fix seeds for embeddings init and sampling
-        trainer = self._init_trainer()
-
+    @staticmethod
+    def _get_graph(dataset: Dataset) -> sparse.csr_matrix:
         ui_csr = dataset.get_user_item_matrix(include_weights=False).copy()
         ui_csr.sum_duplicates()
         ui_csr.data.fill(1)
+        return ui_csr
+
+    def _get_dataloader(self, ui_csr: sparse.csr_matrix) -> DataLoader:
         # Users who interacted with the whole catalog have no valid negatives
         degrees = np.diff(ui_csr.indptr)
         n_pairs = int(degrees[degrees < ui_csr.shape[1]].sum())
@@ -420,17 +470,72 @@ class LightGCNModel(VectorModel[LightGCNModelConfig]):
         n_batches = -(-n_pairs // self.batch_size)
         batch_sizes = torch.full((n_batches,), self.batch_size, dtype=torch.int64)
         batch_sizes[-1] = n_pairs - (n_batches - 1) * self.batch_size
-        dataloader = DataLoader(TensorDataset(batch_sizes), batch_size=None)
+        return DataLoader(TensorDataset(batch_sizes), batch_size=None)
 
-        lightning_model = LightGCNLightningModule(ui_csr, self.n_factors, self.n_layers, self.lr, self.regularization)
-        trainer.fit(lightning_model, dataloader)
+    def _init_training(self, ui_csr: sparse.csr_matrix) -> tp.Tuple[Trainer, LightGCNLightningModule]:
+        # Trainer goes first: `get_trainer_func` may fix seeds for embeddings init and sampling
+        trainer = self._init_trainer()
+        module = LightGCNLightningModule(ui_csr, self.n_factors, self.n_layers, self.lr, self.regularization)
+        return trainer, module
 
-        lightning_model.eval()
+    def _train(self, trainer: Trainer, module: LightGCNLightningModule, dataloader: DataLoader) -> None:
+        module.train()
+        trainer.fit(module, dataloader)
+
+        module.eval()
         with torch.no_grad():
-            user_embeddings, item_embeddings = lightning_model()
-        # With `n_layers=0` embeddings are views of the parameter and keep `requires_grad`
-        self.user_embeddings = user_embeddings.detach().cpu().numpy()
-        self.item_embeddings = item_embeddings.detach().cpu().numpy()
+            user_embeddings, item_embeddings = module()
+        # With `n_layers=0` embeddings are views of the parameter, a copy protects them from further training
+        self.user_embeddings = user_embeddings.detach().cpu().numpy().copy()
+        self.item_embeddings = item_embeddings.detach().cpu().numpy().copy()
+        self._trainer, self._lightning_model = trainer, module
+
+    def _fit(self, dataset: Dataset) -> None:  # type: ignore
+        ui_csr = self._get_graph(dataset)
+        dataloader = self._get_dataloader(ui_csr)
+        self._train(*self._init_training(ui_csr), dataloader)
+
+    def _fit_partial(self, dataset: Dataset, epochs: int) -> None:  # type: ignore
+        if epochs <= 0:
+            raise ValueError(f"Invalid `epochs` value: {epochs}")
+        ui_csr = self._get_graph(dataset)
+        dataloader = self._get_dataloader(ui_csr)
+        if not self.is_fitted:
+            trainer, module = self._init_training(ui_csr)
+        elif self._trainer is None or self._lightning_model is None:
+            raise RuntimeError(
+                "Training state is not saved with the model, use `fit` to train a loaded or copied model"
+            )
+        else:
+            trainer, module = self._trainer, self._lightning_model
+            if not (
+                (module.n_users, module.n_items) == ui_csr.shape
+                and np.array_equal(module.indptr.cpu().numpy(), ui_csr.indptr)
+                and np.array_equal(module.indices.cpu().numpy(), ui_csr.indices)
+            ):
+                raise ValueError("`fit_partial` must be called with the same dataset the model was trained on")
+
+        fit_loop = trainer.fit_loop
+        fit_loop.max_epochs = fit_loop.min_epochs = fit_loop.epoch_progress.current.ready + epochs
+        self._train(trainer, module, dataloader)
+
+    def get_vectors(self) -> tp.Tuple[np.ndarray, np.ndarray]:
+        """
+        Return user and item vector representations from fitted model.
+
+        Rows are ordered by internal ids of the dataset the model was trained on: vector of the user
+        with external id ``user`` is ``user_embeddings[dataset.user_id_map.convert_to_internal([user])[0]]``,
+        external id of the item in row ``i`` is ``dataset.item_id_map.convert_to_external([i])[0]``.
+
+        Returns
+        -------
+        (np.ndarray, np.ndarray)
+            User and item embeddings.
+            Shapes are (n_users, n_factors) and (n_items, n_factors).
+        """
+        if not self.is_fitted:
+            raise NotFittedError(self.__class__.__name__)
+        return self.user_embeddings, self.item_embeddings
 
     def _get_users_factors(self, dataset: Dataset) -> Factors:
         return Factors(self.user_embeddings)

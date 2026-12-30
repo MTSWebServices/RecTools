@@ -13,19 +13,20 @@
 #  limitations under the License.
 
 import io
+import json
 import os
+import pickle
 import subprocess  # nosec
 import sys
 import typing as tp
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 from pydantic import ValidationError
-from pytorch_lightning import Trainer, seed_everything
+from pytorch_lightning import Callback, LightningModule, Trainer, seed_everything
 from scipy import sparse
 
 from rectools import Columns
@@ -52,6 +53,26 @@ def seeded_cpu_trainer() -> Trainer:
         min_epochs=3,
         deterministic=True,
         accelerator="cpu",
+        devices=1,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        logger=False,
+    )
+
+
+class SeedEpochCallback(Callback):
+    """Lightning uses random numbers when `Trainer.fit` starts, so seed is fixed for every epoch."""
+
+    def on_train_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        seed_everything(SEED + trainer.current_epoch)
+
+
+def make_trainer(accelerator: str, epochs: int, seed_epochs: bool = False) -> Trainer:
+    return Trainer(
+        callbacks=[SeedEpochCallback()] if seed_epochs else None,
+        max_epochs=epochs,
+        accelerator=accelerator,
         devices=1,
         enable_checkpointing=False,
         enable_progress_bar=False,
@@ -125,8 +146,8 @@ class TestLightGCNLightningModule:
         module = self.make_module(ui_csr, n_layers=0)
         users, items = module()
         weight = module.embeddings.weight
-        torch.testing.assert_close(users, weight[: ui_csr.shape[0]])
-        torch.testing.assert_close(items, weight[ui_csr.shape[0] :])
+        np.testing.assert_array_equal(users.detach().numpy(), weight[: ui_csr.shape[0]].detach().numpy())
+        np.testing.assert_array_equal(items.detach().numpy(), weight[ui_csr.shape[0] :].detach().numpy())
 
     def test_one_layer_is_mean_of_layers(self, ui_csr: sparse.csr_matrix) -> None:
         module = self.make_module(ui_csr, n_layers=1)
@@ -141,12 +162,20 @@ class TestLightGCNLightningModule:
         module = self.make_module(ui_csr, n_layers=0)
         assert not hasattr(module, "adjacency")
 
-    @pytest.mark.parametrize("csr_available", (True, False))
+    @pytest.mark.parametrize(
+        "csr_available",
+        (
+            pytest.param(
+                True, marks=pytest.mark.skipif(not hasattr(torch, "sparse_csr_tensor"), reason="old torch without CSR")
+            ),
+            False,
+        ),
+    )
     def test_layers_gradient_matches_dense_propagation(
         self, ui_csr: sparse.csr_matrix, csr_available: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         if not csr_available:
-            monkeypatch.delattr(torch, "sparse_csr_tensor")
+            monkeypatch.delattr(torch, "sparse_csr_tensor", raising=False)
         module = self.make_module(ui_csr, n_layers=2)
         assert module.adjacency.layout == (torch.sparse_csr if csr_available else torch.sparse_coo)
         users, items = module()
@@ -158,7 +187,8 @@ class TestLightGCNLightningModule:
         final = (e_0 + adjacency @ e_0 + adjacency @ adjacency @ e_0) / 3
         n_users = ui_csr.shape[0]
         (final[:n_users].sum() + (final[n_users:] ** 2).sum()).backward()
-        torch.testing.assert_close(actual, e_0.grad)
+        assert actual is not None and e_0.grad is not None
+        np.testing.assert_allclose(actual.numpy(), e_0.grad.numpy(), rtol=1e-5, atol=1e-7)
 
     def test_loss_matches_manual_bpr_with_l2(self, ui_csr: sparse.csr_matrix) -> None:
         module = self.make_module(ui_csr, n_layers=2, regularization=0.1)
@@ -187,6 +217,37 @@ class TestLightGCNLightningModule:
         # every non-interacted item can be sampled
         for user in range(ui_csr.shape[0]):
             assert set(negatives[users == user]) == set(np.flatnonzero(dense[user] == 0))
+
+    def test_negatives_for_user_with_one_available_item(self) -> None:
+        ui_csr = sparse.csr_matrix(np.array([[1, 1, 1, 1, 0], [0, 1, 1, 1, 1], [1, 1, 0, 1, 1]], dtype=np.float32))
+        module = self.make_module(ui_csr, n_layers=1)
+        users = torch.arange(3).repeat(100)
+
+        negatives = module.sample_negatives(users)
+
+        assert (negatives == torch.tensor([4, 0, 2]).repeat(100)).all()
+
+    def test_negatives_for_int32_users_and_big_matrix(self) -> None:
+        n_items = 50000
+        rows = np.full(n_items - 1, n_items)
+        ui_csr = sparse.csr_matrix(
+            (np.ones(n_items - 1, dtype=np.float32), (rows, np.arange(n_items - 1))), shape=(n_items + 1, n_items)
+        )
+        module = self.make_module(ui_csr, n_layers=0)
+        negatives = module.sample_negatives(torch.tensor([n_items], dtype=torch.int32))
+        assert negatives.tolist() == [n_items - 1]
+
+    def test_negatives_are_sampled_uniformly(self) -> None:
+        ui_csr = sparse.csr_matrix(np.array([[0, 1, 0, 1, 1, 0], [1, 0, 0, 0, 0, 1]], dtype=np.float32))
+        module = self.make_module(ui_csr, n_layers=1)
+
+        negatives = module.sample_negatives(torch.arange(2).repeat_interleave(100000)).numpy()
+
+        for user, items in enumerate(([0, 2, 5], [1, 2, 3, 4])):
+            frequencies = np.bincount(negatives[user * 100000 : (user + 1) * 100000], minlength=6) / 100000
+            expected = np.zeros(6)
+            expected[items] = 1 / len(items)
+            np.testing.assert_allclose(frequencies, expected, atol=0.01)
 
     def test_positives_are_from_user_interactions(self, ui_csr: sparse.csr_matrix) -> None:
         module = self.make_module(ui_csr, n_layers=1)
@@ -274,6 +335,66 @@ class TestLightGCNModel:
             model.recommend(np.array([10]), DATASET, k=2, filter_viewed=False)
         with pytest.raises(NotFittedError):
             model.recommend_to_items(np.array([11]), DATASET, k=2)
+        with pytest.raises(NotFittedError):
+            model.get_vectors()
+
+    def test_get_vectors(self) -> None:
+        model = make_model().fit(DATASET)
+        user_embeddings, item_embeddings = model.get_vectors()
+        assert user_embeddings.shape == (4, 8)
+        assert item_embeddings.shape == (6, 8)
+
+        reco = model.recommend(np.array([20]), DATASET, k=6, filter_viewed=False)
+
+        # rows are ordered by internal ids of the dataset
+        scores = item_embeddings @ user_embeddings[DATASET.user_id_map.convert_to_internal([20])[0]]
+        order = np.argsort(-scores)
+        np.testing.assert_array_equal(reco[Columns.Item], DATASET.item_id_map.convert_to_external(order))
+        np.testing.assert_allclose(reco[Columns.Score], scores[order], rtol=1e-5)
+
+    @pytest.mark.parametrize("n_layers", (0, 2))
+    @pytest.mark.parametrize("first_call", ("fit", "fit_partial"))
+    def test_fit_partial_is_equal_to_fit(self, n_layers: int, first_call: str) -> None:
+        def make_seeded_model(epochs: int) -> LightGCNModel:
+            seed_everything(SEED)
+            kwargs = {"accelerator": "cpu", "epochs": epochs, "seed_epochs": True}
+            return LightGCNModel(
+                n_factors=8,
+                n_layers=n_layers,
+                batch_size=4,
+                lr=0.01,
+                get_trainer_func=make_trainer,
+                get_trainer_func_kwargs=kwargs,
+            )
+
+        expected = make_seeded_model(epochs=3).fit(DATASET).get_vectors()
+
+        model = make_seeded_model(epochs=1)
+        model = model.fit(DATASET) if first_call == "fit" else model.fit_partial(DATASET, epochs=1)
+        first_vectors = model.get_vectors()
+        first_vectors_copy = tuple(vectors.copy() for vectors in first_vectors)
+        actual = model.fit_partial(DATASET, epochs=2).get_vectors()
+
+        for actual_vectors, expected_vectors in zip(actual, expected):
+            np.testing.assert_allclose(actual_vectors, expected_vectors, rtol=1e-5, atol=1e-7)
+        # exported vectors are not changed by further training
+        for vectors, vectors_copy in zip(first_vectors, first_vectors_copy):
+            np.testing.assert_array_equal(vectors, vectors_copy)
+
+    def test_fit_partial_raises_on_invalid_epochs(self) -> None:
+        with pytest.raises(ValueError, match="epochs"):
+            make_model().fit_partial(DATASET, epochs=0)
+
+    def test_fit_partial_raises_on_another_dataset(self) -> None:
+        model = make_model().fit(DATASET)
+        with pytest.raises(ValueError, match="same dataset"):
+            model.fit_partial(Dataset.construct(INTERACTIONS.iloc[:-1]), epochs=1)
+
+    def test_fit_partial_raises_on_loaded_model(self) -> None:
+        model = LightGCNModel.loads(make_model().fit(DATASET).dumps())
+        with pytest.raises(RuntimeError, match="Training state is not saved"):
+            model.fit_partial(DATASET, epochs=1)
+        model.fit(DATASET).fit_partial(DATASET, epochs=1)
 
     @pytest.mark.parametrize(
         "param, value",
@@ -339,34 +460,26 @@ class TestLightGCNModel:
         trainers: tp.List[Trainer] = []
 
         def get_trainer() -> Trainer:
-            trainer = Trainer(
-                max_epochs=1,
-                accelerator="cpu",
-                devices=1,
-                enable_checkpointing=False,
-                enable_progress_bar=False,
-                enable_model_summary=False,
-                logger=False,
-            )
-            trainers.append(trainer)
-            return trainer
+            trainers.append(make_trainer("cpu", epochs=1))
+            return trainers[-1]
 
         LightGCNModel(n_factors=4, n_layers=1, batch_size=batch_size, get_trainer_func=get_trainer).fit(DATASET)
 
         assert trainers[0].global_step == int(np.ceil(n_pairs / batch_size))
 
     def test_default_trainer(self) -> None:
+        # Must also work on Apple Silicon: MPS does not support sparse matrices
         model = LightGCNModel(n_factors=4, n_layers=1, epochs=1, recommend_use_gpu_ranking=False).fit(DATASET)
         assert model.is_fitted
         assert model.user_embeddings.shape == (4, 4)
         assert model.item_embeddings.shape == (6, 4)
 
-    def test_state_has_no_torch_objects(self) -> None:
-        model = make_model().fit(DATASET)
-        for value in vars(model).values():
+    def test_saved_state_has_no_torch_objects(self) -> None:
+        state = pickle.loads(make_model().fit(DATASET).dumps()).__dict__  # nosec
+        for value in state.values():
             assert not isinstance(value, (torch.Tensor, torch.nn.Module, Trainer))
-        assert isinstance(model.user_embeddings, np.ndarray)
-        assert isinstance(model.item_embeddings, np.ndarray)
+        assert isinstance(state["user_embeddings"], np.ndarray)
+        assert isinstance(state["item_embeddings"], np.ndarray)
 
     def test_load_on_cpu_without_cuda(self, tmp_path: Path) -> None:
         # Default trainer uses GPU if it is available
@@ -401,13 +514,13 @@ class TestLightGCNModel:
         model = make_model().fit(DATASET)
         assert_dumps_loads_do_not_change_model(model, DATASET)
 
-    def test_save_load(self) -> None:
+    def test_save_load(self, tmp_path: Path) -> None:
         model = make_model().fit(DATASET)
         assert_save_load_do_not_change_model(model, DATASET)
 
-        with NamedTemporaryFile() as f:
-            model.save(f.name)
-            loaded = load_model(f.name)
+        path = tmp_path / "model.pkl"
+        model.save(path)
+        loaded = load_model(path)
         items = DATASET.item_id_map.external_ids
         pd.testing.assert_frame_equal(
             loaded.recommend_to_items(items, DATASET, k=3), model.recommend_to_items(items, DATASET, k=3)
@@ -426,6 +539,7 @@ class TestLightGCNModelConfiguration:
             "epochs": 3,
             "deterministic": True,
             "get_trainer_func": seeded_cpu_trainer,
+            "get_trainer_func_kwargs": None,
             "recommend_n_threads": 1,
             "recommend_use_gpu_ranking": False,
             "verbose": 0,
@@ -455,6 +569,47 @@ class TestLightGCNModelConfiguration:
         initial_config["get_trainer_func"] = "tests.models.nn.test_lightgcn.seeded_cpu_trainer"
         model = LightGCNModel.from_config(initial_config)
         assert model.get_trainer_func is seeded_cpu_trainer
+
+    @pytest.mark.parametrize("accelerator", ("cpu", "gpu"))
+    def test_trainer_kwargs_are_recovered(self, accelerator: str, tmp_path: Path) -> None:
+        kwargs = {"accelerator": accelerator, "epochs": 2}
+        model = LightGCNModel(n_factors=4, get_trainer_func=make_trainer, get_trainer_func_kwargs=kwargs)
+        path = tmp_path / "model.pkl"
+        model.save(path)
+
+        config = model.get_config(simple_types=True)
+        params = model.get_params(simple_types=True)
+        assert params["get_trainer_func"] == "tests.models.nn.test_lightgcn.make_trainer"
+        for recovered in (LightGCNModel.from_config(config), load_model(path)):
+            assert isinstance(recovered, LightGCNModel)
+            assert recovered.get_trainer_func is make_trainer
+            assert recovered.get_trainer_func_kwargs == kwargs
+            assert recovered.get_config(simple_types=True) == config
+
+    def test_trainer_class_is_recovered_in_another_process(self, tmp_path: Path) -> None:
+        kwargs = {"accelerator": "cpu", "max_epochs": 1, "logger": False, "enable_checkpointing": False}
+        model = LightGCNModel(n_factors=4, get_trainer_func=Trainer, get_trainer_func_kwargs=kwargs).fit(DATASET)
+        path = tmp_path / "model.pkl"
+        model.save(path)
+        config = model.get_config(simple_types=True)
+        script = (
+            "import json, sys; "
+            "from rectools.models import LightGCNModel, load_model; "
+            "config = json.loads(sys.argv[2]); "
+            "assert load_model(sys.argv[1]).get_config(simple_types=True) == config; "
+            "assert LightGCNModel.from_config(config).get_config(simple_types=True) == config"
+        )
+        subprocess.run([sys.executable, "-c", script, str(path), json.dumps(config)], check=True)  # nosec
+
+    @pytest.mark.parametrize(
+        "accelerator",
+        ("cpu", pytest.param("gpu", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))),
+    )
+    def test_fitted_model_with_trainer_kwargs_is_recovered(self, accelerator: str) -> None:
+        kwargs = {"accelerator": accelerator, "epochs": 2}
+        model = LightGCNModel(n_factors=4, get_trainer_func=make_trainer, get_trainer_func_kwargs=kwargs).fit(DATASET)
+        assert_save_load_do_not_change_model(model, DATASET)
+        assert LightGCNModel.from_config(model.get_config(simple_types=True)).fit(DATASET).is_fitted
 
     def test_default_config_and_default_model_params_are_the_same(self) -> None:
         assert_default_config_and_default_model_params_are_the_same(LightGCNModel(), {})

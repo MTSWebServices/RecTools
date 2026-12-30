@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
-- `LightGCNModel` graph collaborative filtering model with BPR loss, configs and serialization support ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
+- `LightGCNModel` graph collaborative filtering model with BPR loss, `fit_partial`, `get_vectors`, configs and serialization support ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
 - KION benchmark script `benchmark/kion_benchmark.py` comparing RecTools models on a time-based split ([#337](https://github.com/MTSWebServices/RecTools/pull/337))
 
 ### Changed
