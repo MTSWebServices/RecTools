@@ -1,4 +1,4 @@
-#  Copyright 2022-2025 MTS (Mobile Telesystems)
+#  Copyright 2022-2026 MTS (Mobile Telesystems)
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -14,7 +14,8 @@
 
 import typing as tp
 from copy import deepcopy
-from tempfile import NamedTemporaryFile
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -88,9 +89,11 @@ def assert_save_load_do_not_change_model(
         users = dataset.user_id_map.external_ids[:2]
         return model.recommend(users=users, dataset=dataset, k=2, filter_viewed=False)
 
-    with NamedTemporaryFile() as f:
-        model.save(f.name)
-        recovered_model = load_model(f.name)
+    # An open `NamedTemporaryFile` can't be reopened by name on Windows
+    with TemporaryDirectory() as tmp_dir:
+        path = Path(tmp_dir) / "model.pkl"
+        model.save(path)
+        recovered_model = load_model(path)
 
     assert isinstance(recovered_model, model.__class__)
 

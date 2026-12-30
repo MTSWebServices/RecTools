@@ -1,4 +1,4 @@
-#  Copyright 2025 MTS (Mobile Telesystems)
+#  Copyright 2025-2026 MTS (Mobile Telesystems)
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -40,6 +40,7 @@ from ..item_net import (
     ItemNetConstructorBase,
     SumOfEmbeddingsConstructor,
 )
+from ..utils import TrainerCallable, TrainerCallableSerialized
 from .data_preparator import InitKwargs, TransformerDataPreparatorBase
 from .lightning import TransformerLightningModule, TransformerLightningModuleBase
 from .negative_sampler import CatalogUniformSampler, TransformerNegativeSamplerBase
@@ -165,18 +166,6 @@ ValMaskCallable = Callable[..., np.ndarray]
 
 ValMaskCallableSerialized = tpe.Annotated[
     ValMaskCallable,
-    BeforeValidator(_get_class_obj),
-    PlainSerializer(
-        func=get_class_or_function_full_path,
-        return_type=str,
-        when_used="json",
-    ),
-]
-
-TrainerCallable = Callable[..., Trainer]
-
-TrainerCallableSerialized = tpe.Annotated[
-    TrainerCallable,
     BeforeValidator(_get_class_obj),
     PlainSerializer(
         func=get_class_or_function_full_path,
