@@ -61,7 +61,7 @@ from rectools.metrics import MAP, NDCG, CatalogCoverage, MeanInvUserFreq, Recall
 from rectools.model_selection import TimeRangeSplitter
 from rectools.models import EASEModel, ImplicitALSWrapperModel, LightGCNModel, PopularModel, SASRecModel
 from rectools.models.base import ModelBase
-from rectools.models.nn.item_net import IdEmbeddingsItemNet
+from rectools.models.nn.item_net import IdEmbeddingsItemNet, ItemNetBase
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BENCHMARK_DIR / "data" / "kion"
@@ -137,6 +137,15 @@ def make_trainer_kwargs(accelerator: str, epochs: int, deterministic: bool = Fal
     }
 
 
+def make_sasrec(device: str, item_net_block_types: tp.Sequence[tp.Type[ItemNetBase]]) -> SASRecModel:
+    return SASRecModel(
+        **{**SASREC_PARAMS, "item_net_block_types": tuple(item_net_block_types)},
+        recommend_torch_device="cuda" if device == "gpu" else device,
+        get_trainer_func=Trainer,
+        get_trainer_func_kwargs=make_trainer_kwargs(device, SASREC_PARAMS["epochs"], deterministic=True),
+    )
+
+
 def make_lightgcn(params: Params, device: str) -> LightGCNModel:
     return LightGCNModel(
         **params,
@@ -174,12 +183,7 @@ def make_model(
         model = ImplicitALSWrapperModel(AlternatingLeastSquares(**params, use_gpu=on_gpu))
     elif name == "sasrec_ids":
         params = {**SASREC_PARAMS, "item_net_block_types": "IdEmbeddingsItemNet"}
-        model = SASRecModel(
-            **SASREC_PARAMS,
-            recommend_torch_device="cuda" if on_gpu else device,
-            get_trainer_func=Trainer,  # a function from this script can't be imported in another process
-            get_trainer_func_kwargs=make_trainer_kwargs(device, SASREC_PARAMS["epochs"], deterministic=True),
-        )
+        model = make_sasrec(device, (IdEmbeddingsItemNet,))
     else:
         params = get_lightgcn_params(name, lightgcn_epochs or {})
         model = make_lightgcn(params, device)
@@ -282,10 +286,16 @@ def calc_benchmark_metrics(
 
 
 def evaluate_model(
-    name: str, model: ModelBase, train: pd.DataFrame, test: pd.DataFrame, seed: int
+    name: str,
+    model: ModelBase,
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    seed: int,
+    dataset: tp.Optional[Dataset] = None,
 ) -> tp.Dict[str, tp.Any]:
-    """Fit the model on train, recommend to test users and calculate metrics."""
-    dataset = Dataset.construct(train)
+    """Fit the model on train, recommend to test users and calculate metrics. Pass `dataset` to use features."""
+    if dataset is None:
+        dataset = Dataset.construct(train)
     seed_everything(seed, workers=True)
     print(f"[{name}] fit")
     start = time.perf_counter()
@@ -415,13 +425,14 @@ def make_report(
     split: Split,
     results: tp.List[tp.Dict[str, tp.Any]],
     params: tp.Dict[str, Params],
-    ablation: tp.Optional[Ablation],
+    ablation: tp.Optional[Ablation] = None,
+    full_run_command: str = FULL_RUN_COMMAND,
 ) -> str:
     max_users = args.max_users
     smoke_note = (
         f"> **Smoke run on {max_users} sampled users (`--max-users {max_users} --seed {args.seed}`), "
         "not a full benchmark result.**\n"
-        f"> Full benchmark: `{FULL_RUN_COMMAND}`\n\n"
+        f"> Full benchmark: `{full_run_command}`\n\n"
         if max_users is not None
         else ""
     )
